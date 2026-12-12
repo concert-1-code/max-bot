@@ -1,36 +1,62 @@
 import os
 import asyncio
-from aiohttp import web
+import aiohttp
 from aiogram import Bot, Dispatcher, types
 from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
-from openai import OpenAI
+from aiohttp import web
 
-# Ключи будут браться из настроек Render (Environment Variables)
+# Берем ключи из настроек Render (Environment Variables)
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+DIFY_API_KEY = os.getenv("DIFY_API_KEY")
 
 bot = Bot(token=TELEGRAM_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
-client = OpenAI(api_key=OPENAI_API_KEY)
+
+# Здесь будет храниться память диалога для каждого пользователя
+user_conversations = {}
 
 @dp.message()
 async def handle_message(message: types.Message):
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
+    
+    user_id = str(message.from_user.id)
+    conversation_id = user_conversations.get(user_id, "")
+
+    # Запрос к вашему агенту Максу в Dify
+    payload = {
+        "inputs": {},
+        "query": message.text,
+        "response_mode": "blocking",
+        "conversation_id": conversation_id,
+        "user": user_id
+    }
+    
+    headers = {
+        "Authorization": f"Bearer {DIFY_API_KEY}",
+        "Content-Type": "application/json"
+    }
+
     try:
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=[
-                {"role": "system", "content": "Ты — Макс, продвинутый ИИ-ассистент и стратегический партнер Максима Логинова. Общайся вежливо, дружелюбно, профессионально и по делу."},
-                {"role": "user", "content": message.text}
-            ]
-        )
-        answer = response.choices[0].message.content
-        await message.reply(answer)
+        async with aiohttp.ClientSession() as session:
+            async with session.post("https://api.dify.ai/v1/chat-messages", json=payload, headers=headers) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    answer = data.get("answer", "Не могу ответить.")
+                    
+                    # Запоминаем ID диалога, чтобы Макс помнил предыдущие сообщения
+                    new_conv_id = data.get("conversation_id")
+                    if new_conv_id:
+                        user_conversations[user_id] = new_conv_id
+                        
+                    await message.reply(answer)
+                else:
+                    error_text = await response.text()
+                    await message.reply(f"Ошибка Dify (Код {response.status}): {error_text}")
     except Exception as e:
         await message.reply(f"Ошибочка: {e}")
 
-# --- Этот блок нужен только для того, чтобы Render не ругался ---
+# Этот блок нужен только для того, чтобы Render считал сервис "живым"
 async def web_server():
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="Bot is alive!"))
@@ -38,11 +64,10 @@ async def web_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080)))
     await site.start()
-# ----------------------------------------------------------------
 
 async def main():
     asyncio.create_task(web_server()) # Запускаем фейковый сайт
-    await dp.start_polling(bot)       # Запускаем самого бота
+    await dp.start_polling(bot)       # Запускаем бота
 
 if __name__ == "__main__":
     asyncio.run(main())
