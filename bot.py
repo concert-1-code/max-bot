@@ -13,7 +13,7 @@ DIFY_API_KEY = os.getenv("DIFY_API_KEY")
 bot = Bot(token=TELEGRAM_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
-# Здесь будет храниться память диалога для каждого пользователя
+# Память для диалогов (чтобы Макс помнил контекст)
 user_conversations = {}
 
 @dp.message()
@@ -44,7 +44,7 @@ async def handle_message(message: types.Message):
                     data = await response.json()
                     answer = data.get("answer", "Не могу ответить.")
                     
-                    # Запоминаем ID диалога, чтобы Макс помнил предыдущие сообщения
+                    # Сохраняем ID диалога для памяти
                     new_conv_id = data.get("conversation_id")
                     if new_conv_id:
                         user_conversations[user_id] = new_conv_id
@@ -56,7 +56,7 @@ async def handle_message(message: types.Message):
     except Exception as e:
         await message.reply(f"Ошибочка: {e}")
 
-# Этот блок нужен только для того, чтобы Render считал сервис "живым"
+# Фейковый сайт, чтобы Render не выдавал ошибку
 async def web_server():
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="Bot is alive!"))
@@ -66,6 +66,9 @@ async def web_server():
     await site.start()
 
 async def main():
+    # ОЧИЩАЕМ СТАРЫЙ WEBHOOK, ЧТОБЫ БОТ ЗАРАБОТАЛ
+    await bot.delete_webhook(drop_pending_updates=True)
+    
     asyncio.create_task(web_server()) # Запускаем фейковый сайт
     await dp.start_polling(bot)       # Запускаем бота
 
