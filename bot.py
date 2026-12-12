@@ -1,6 +1,7 @@
 import os
 import asyncio
 import aiohttp
+import json
 from aiogram import Bot, Dispatcher, types
 from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
@@ -29,19 +30,21 @@ async def stream_dify_response(payload, headers):
             
             # Читаем поток данных
             async for line in response.content:
-                line = line.decode('utf-8').strip()
-                if line.startswith("data: "):
-                    data_str = line[6:]
+                line_str = line.decode('utf-8').strip()
+                if line_str.startswith("data:"):
+                    data_str = line_str[5:].strip()
+                    if data_str == "[DONE]":
+                        break
                     try:
-                        import json
                         data = json.loads(data_str)
-                        event = data.get("event")
-                        
-                        if event == "message":
+                        # Ловим финальный ответ или промежуточные мысли агента
+                        if data.get("event") in ["message", "agent_message"]:
                             answer_text += data.get("answer", "")
-                        elif event == "message_end":
-                            conversation_id = data.get("conversation_id", "")
-                    except:
+                        
+                        # Сохраняем ID диалога
+                        if data.get("conversation_id"):
+                            conversation_id = data.get("conversation_id")
+                    except json.JSONDecodeError:
                         continue
     return answer_text, conversation_id
 
@@ -52,11 +55,10 @@ async def handle_message(message: types.Message):
     user_id = str(message.from_user.id)
     conversation_id = user_conversations.get(user_id, "")
 
-    # Запрос к Dify в режиме streaming
     payload = {
         "inputs": {},
         "query": message.text,
-        "response_mode": "streaming",  # <--- ИСПРАВЛЕНИЕ ЗДЕСЬ
+        "response_mode": "streaming",
         "conversation_id": conversation_id,
         "user": user_id
     }
