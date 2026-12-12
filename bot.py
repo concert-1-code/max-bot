@@ -5,9 +5,9 @@ from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 from openai import OpenAI
 
-# Сюда вставь свои ключи
-TELEGRAM_TOKEN = "ВСТАВЬ_СВОЙ_ТОКЕН_ОТ_BOTFATHER"
-OPENAI_API_KEY = "ВСТАВЬ_СВОЙ_КЛЮЧ_ОТ_OPENAI"
+# Г‘ГѕГ¤Г  ГўГ±ГІГ ГўГј Г±ГўГ®ГЁ ГЄГ«ГѕГ·ГЁ
+TELEGRAM_TOKEN = "Г‚Г‘Г’ГЂГ‚Гњ_Г‘Г‚ГЋГ‰_Г’ГЋГЉГ…ГЌ_ГЋГ’_BOTFATHER"
+OPENAI_API_KEY = "Г‚Г‘Г’ГЂГ‚Гњ_Г‘Г‚ГЋГ‰_ГЉГ‹ГћГ—_ГЋГ’_OPENAI"
 
 bot = Bot(token=TELEGRAM_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
@@ -20,14 +20,14 @@ async def handle_message(message: types.Message):
         response = client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[
-                {"role": "system", "content": "Ты — Макс, продвинутый ИИ-ассистент и стратегический партнер Максима Логинов. Общайся вежливо, дружелюбно, профессионально и по делу."},
+                {"role": "system", "content": "Г’Г» вЂ” ГЊГ ГЄГ±, ГЇГ°Г®Г¤ГўГЁГ­ГіГІГ»Г© Г€Г€-Г Г±Г±ГЁГ±ГІГҐГ­ГІ ГЁ Г±ГІГ°Г ГІГҐГЈГЁГ·ГҐГ±ГЄГЁГ© ГЇГ Г°ГІГ­ГҐГ° ГЊГ ГЄГ±ГЁГ¬Г  Г‹Г®ГЈГЁГ­Г®Гў. ГЋГЎГ№Г Г©Г±Гї ГўГҐГ¦Г«ГЁГўГ®, Г¤Г°ГіГ¦ГҐГ«ГѕГЎГ­Г®, ГЇГ°Г®ГґГҐГ±Г±ГЁГ®Г­Г Г«ГјГ­Г® ГЁ ГЇГ® Г¤ГҐГ«Гі."},
                 {"role": "user", "content": message.text}
             ]
         )
         answer = response.choices[0].message.content
         await message.reply(answer)
     except Exception as e:
-        await message.reply(f"Ошибочка: {e}")
+        await message.reply(f"ГЋГёГЁГЎГ®Г·ГЄГ : {e}")
 
 async def main():
     await dp.start_polling(bot)
