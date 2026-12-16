@@ -52,7 +52,28 @@ async def stream_dify_response(payload, headers):
     return answer_text, conversation_id
 
 
-# 3. Конвертация OGG (Telegram voice) -> MP3 для Dify
+# 3. Получение последнего conversation_id из Dify (чтобы сессия не сбрасывалась после сна Render)
+async def get_last_conversation_id(user_id: str) -> str:
+    url = f"https://api.dify.ai/v1/conversations?user={user_id}&limit=1"
+    headers = {"Authorization": f"Bearer {DIFY_API_KEY}"}
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    items = data.get("data", [])
+                    if items:
+                        return items[0].get("id", "")
+                else:
+                    print(f"Не удалось получить историю диалогов: {resp.status}")
+    except Exception as e:
+        print("Ошибка восстановления conversation_id:", e)
+
+    return ""
+
+
+# 4. Конвертация OGG (Telegram voice) -> MP3 для Dify
 def convert_ogg_to_mp3_sync(ogg_bytes: bytes) -> bytes:
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     in_path = None
@@ -85,7 +106,7 @@ async def convert_ogg_to_mp3(ogg_bytes: bytes) -> bytes:
     return await asyncio.to_thread(convert_ogg_to_mp3_sync, ogg_bytes)
 
 
-# 4. Загрузка файла в Dify (/v1/files/upload)
+# 5. Загрузка файла в Dify (/v1/files/upload)
 async def upload_to_dify(file_bytes: bytes, filename: str, mime_type: str, user_id: str) -> str:
     url = "https://api.dify.ai/v1/files/upload"
     headers = {"Authorization": f"Bearer {DIFY_API_KEY}"}
@@ -103,11 +124,17 @@ async def upload_to_dify(file_bytes: bytes, filename: str, mime_type: str, user_
             return data["id"]
 
 
-# 5. Обработчик сообщений (текст + голосовые)
+# 6. Обработчик сообщений (текст + голосовые)
 @dp.message()
 async def handle_message(message: types.Message):
     user_id = str(message.from_user.id)
     conversation_id = user_conversations.get(user_id, "")
+
+    # Если после перезапуска Render память очистилась — восстанавливаем диалог из Dify
+    if not conversation_id:
+        conversation_id = await get_last_conversation_id(user_id)
+        if conversation_id:
+            user_conversations[user_id] = conversation_id
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
@@ -196,7 +223,7 @@ async def web_server():
     await site.start()
 
 
-# 6. Запуск
+# 7. Запуск
 async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     asyncio.create_task(web_server())
