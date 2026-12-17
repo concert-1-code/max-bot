@@ -11,6 +11,7 @@ import imageio_ffmpeg
 from aiogram import Bot, Dispatcher, types
 from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
+from aiogram.filters import CommandStart
 from aiohttp import web
 
 # Берем ключи из настроек Render (Environment Variables)
@@ -28,7 +29,8 @@ dp = Dispatcher()
 # Память для диалогов
 user_conversations = {}
 
-# Пользователи, по которым уже отправляли уведомление о старте диалога
+# Кого уже уведомляли о старте / первом сообщении
+started_notified = set()
 notified_new_users = set()
 
 # Ключевые слова для этапа 3 (заявка / связь с руководителем)
@@ -212,9 +214,60 @@ async def send_stage_notification(
     await notify_admin(text)
 
 
-# 9. Обработчик сообщений (текст + голосовые)
+# 9. Обработка /start (первое открытие бота)
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message):
+    user_id = str(message.from_user.id)
+    is_admin = (ADMIN_ID is not None and message.from_user.id == ADMIN_ID)
+
+    # Если это босс
+    if is_admin:
+        await safe_reply(
+            message,
+            "👋 <b>Привет, Босс!</b> Я на связи.\n\n"
+            "Пиши мне задачи текстом или голосовым — помогу с рабочими вопросами.\n"
+            "Уведомления по клиентам и этапам их переписки будут приходить сюда же."
+        )
+        return
+
+    # Если это клиент
+    await safe_reply(
+        message,
+        "Здравствуйте! 👋 Меня зовут <b>Макс</b>, я ИИ-ассистент.\n\n"
+        "Помогу подобрать услугу, подскажу стоимость и сроки, отвечу на вопросы.\n"
+        "Напишите, что вас интересует — текстом или голосовым сообщением. Например:\n"
+        "• «Хочу заказать сайт»\n"
+        "• «Сколько стоит разработка?»\n"
+        "• «Хочу связаться с руководителем»"
+    )
+
+    # Уведомляем админа, что новый человек открыл бота (только один раз)
+    if user_id not in started_notified:
+        started_notified.add(user_id)
+
+        username = f"@{message.from_user.username}" if message.from_user.username else "без username"
+        payload = ""
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) > 1:
+            payload = html.escape(parts[1].strip())
+
+        source_note = f"\n🔗 <b>Источник/метка:</b> <code>{payload}</code>" if payload else ""
+
+        await notify_admin(
+            f"🟢 <b>ЭТАП 1 — НОВЫЙ ПОЛЬЗОВАТЕЛЬ ОТКРЫЛ БОТА (Начало переписки)</b>\n\n"
+            f"👤 <b>Клиент:</b> {html.escape(message.from_user.full_name)} "
+            f"({html.escape(username)}, ID: <code>{message.from_user.id}</code>){source_note}\n"
+            f"💬 <b>Действие:</b> нажал(а) «Запустить» (/start)"
+        )
+
+
+# 10. Обработчик сообщений (текст + голосовые)
 @dp.message()
 async def handle_message(message: types.Message):
+    # Игнорируем любые команды вроде /help, /start и т.д.
+    if message.text and message.text.startswith("/"):
+        return
+
     user_id = str(message.from_user.id)
     is_admin = (ADMIN_ID is not None and message.from_user.id == ADMIN_ID)
 
@@ -236,6 +289,7 @@ async def handle_message(message: types.Message):
 
     payload = None
     client_msg_for_admin = ""
+    role_prefix = "[БОСС] " if is_admin else "[КЛИЕНТ] "
 
     # --- ГОЛОСОВОЕ ---
     if message.voice:
@@ -257,7 +311,7 @@ async def handle_message(message: types.Message):
 
             payload = {
                 "inputs": {},
-                "query": "Пользователь отправил голосовое сообщение. Послушай его и ответь на его содержание.",
+                "query": f"{role_prefix}Пользователь отправил голосовое сообщение. Послушай его и ответь на его содержание.",
                 "response_mode": "streaming",
                 "conversation_id": conversation_id,
                 "user": user_id,
@@ -278,7 +332,7 @@ async def handle_message(message: types.Message):
         client_msg_for_admin = message.text
         payload = {
             "inputs": {},
-            "query": message.text,
+            "query": f"{role_prefix}{message.text}",
             "response_mode": "streaming",
             "conversation_id": conversation_id,
             "user": user_id,
@@ -339,7 +393,7 @@ async def web_server():
     await site.start()
 
 
-# 10. Запуск
+# 11. Запуск
 async def main():
     if not ADMIN_ID:
         print("ВНИМАНИЕ: переменная ADMIN_ID не задана!")
