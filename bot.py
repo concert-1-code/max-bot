@@ -31,7 +31,7 @@ user_conversations = {}
 # Пользователи, по которым уже отправляли уведомление о старте диалога
 notified_new_users = set()
 
-# Ключевые слова-подстраховка, если ИИ забудет метку этапа
+# Ключевые слова для этапа 3 (заявка / связь с руководителем)
 HANDOFF_KEYWORDS = [
     "руководител", "менеджер", "позвони", "перезвон", "связь", "связаться",
     "заказ", "оформить", "купить", "цена", "стоимость", "сколько стоит",
@@ -41,7 +41,6 @@ PHONE_REGEX = re.compile(r"(\+?\d[\d\s\-\(\)]{7,}\d)")
 EMAIL_REGEX = re.compile(r"[\w\.-]+@[\w\.-]+\.\w+")
 
 
-# Безопасная отправка ответа клиенту (если HTML сломается — отправит простым текстом)
 async def safe_reply(message: types.Message, text: str):
     try:
         await message.reply(text, parse_mode=ParseMode.HTML)
@@ -49,7 +48,7 @@ async def safe_reply(message: types.Message, text: str):
         await message.reply(text, parse_mode=None)
 
 
-# 2. Вспомогательная функция для чтения ответа Dify
+# 2. Чтение потокового ответа Dify
 async def stream_dify_response(payload, headers):
     answer_text = ""
     conversation_id = ""
@@ -78,7 +77,7 @@ async def stream_dify_response(payload, headers):
     return answer_text, conversation_id
 
 
-# 3. Получение последнего conversation_id из Dify (чтобы сессия не сбрасывалась после сна Render)
+# 3. Получение последнего conversation_id из Dify (память после сна Render)
 async def get_last_conversation_id(user_id: str) -> str:
     url = f"https://api.dify.ai/v1/conversations?user={user_id}&limit=1"
     headers = {"Authorization": f"Bearer {DIFY_API_KEY}"}
@@ -156,76 +155,64 @@ async def notify_admin(text: str):
     try:
         chunks = [text[i:i + 3800] for i in range(0, len(text), 3800)]
         for chunk in chunks:
-            await bot.send_message(chat_id=ADMIN_ID, text=chunk, parse_mode=ParseMode.HTML)
+            try:
+                await bot.send_message(chat_id=ADMIN_ID, text=chunk, parse_mode=ParseMode.HTML)
+            except Exception:
+                await bot.send_message(chat_id=ADMIN_ID, text=chunk, parse_mode=None)
     except Exception as e:
         print(f"Ошибка отправки уведомления админу: {e}")
 
 
-# 7. Формирование уведомления по этапу переписки
+# 7. Классификация этапа, если Gemini не прислал [[STAGE:...]]
+def classify_stage(is_first_contact: bool, msg_text: str, stage_info: str) -> str:
+    if stage_info:
+        return stage_info
+
+    lower_msg = msg_text.lower()
+    if PHONE_REGEX.search(msg_text) or EMAIL_REGEX.search(msg_text):
+        return "3 | Этап: Связь с руководителем | Контакт: оставлен клиентом"
+
+    if any(k in lower_msg for k in HANDOFF_KEYWORDS):
+        return "3 | Этап: Связь с руководителем / заявка"
+
+    if is_first_contact:
+        return "1 | Этап: Начало переписки"
+
+    return "2 | Этап: Консультация / предложение"
+
+
+# 8. Отправка уведомления по этапу
 async def send_stage_notification(
     user_obj: types.User,
     user_msg_text: str,
     clean_bot_answer: str,
-    stage_info: str,
-    is_first_contact: bool,
-    fallback_reason: str = ""
+    stage_info: str
 ):
     username = f"@{user_obj.username}" if user_obj.username else "без username"
     client_label = f"{html.escape(user_obj.full_name)} ({html.escape(username)}, ID: <code>{user_obj.id}</code>)"
     client_msg_safe = html.escape(user_msg_text[:1000])
     bot_answer_safe = html.escape(clean_bot_answer[:2000])
+    info_lower = stage_info.lower()
+    info_safe = html.escape(stage_info)
 
-    if stage_info:
-        info_lower = stage_info.lower()
-        info_safe = html.escape(stage_info)
+    if info_lower.startswith("3") or "руководител" in info_lower or "контакт" in info_lower:
+        header = "🔥 <b>ЭТАП 3 — ЗАЯВКА / СВЯЗЬ С РУКОВОДИТЕЛЕМ</b>"
+    elif info_lower.startswith("2") or "предложение" in info_lower or "консультац" in info_lower:
+        header = "📌 <b>ЭТАП 2 — КОНСУЛЬТАЦИЯ / ПРЕДЛОЖЕНИЕ</b>"
+    else:
+        header = "🟢 <b>ЭТАП 1 — НАЧАЛО ПЕРЕПИСКИ</b>"
 
-        if (
-            info_lower.startswith("3")
-            or "руководител" in info_lower
-            or "время:" in info_lower
-            or "контакт:" in info_lower
-        ):
-            header = "🔥 <b>ЭТАП 3 — КЛИЕНТ ХОЧЕТ СВЯЗАТЬСЯ С РУКОВОДИТЕЛЕМ</b>"
-        elif (
-            info_lower.startswith("2")
-            or "предложение" in info_lower
-            or "тема:" in info_lower
-        ):
-            header = "📌 <b>ЭТАП 2 — ПРЕДЛОЖЕНИЕ / КОНСУЛЬТАЦИЯ</b>"
-        else:
-            header = "🟢 <b>ЭТАП 1 — НАЧАЛО ПЕРЕПИСКИ</b>"
-
-        text = (
-            f"{header}\n\n"
-            f"👤 <b>Клиент:</b> {client_label}\n"
-            f"📝 <b>Написал:</b> {client_msg_safe}\n\n"
-            f"🏷 <b>Этап:</b> {info_safe}\n\n"
-            f"🤖 <b>Ответ Макса:</b>\n{bot_answer_safe}"
-        )
-        await notify_admin(text)
-        return
-
-    if is_first_contact:
-        text = (
-            f"🟢 <b>ЭТАП 1 — НОВАЯ ПЕРЕПИСКА (Начало диалога)</b>\n\n"
-            f"👤 <b>Клиент:</b> {client_label}\n"
-            f"📝 <b>Первое сообщение:</b> {client_msg_safe}\n\n"
-            f"🤖 <b>Ответ Макса:</b>\n{bot_answer_safe}"
-        )
-        await notify_admin(text)
-        return
-
-    if fallback_reason:
-        text = (
-            f"⚠️ <b>ВАЖНОЕ СООБЩЕНИЕ ({html.escape(fallback_reason)})</b>\n\n"
-            f"👤 <b>Клиент:</b> {client_label}\n"
-            f"📝 <b>Написал:</b> {client_msg_safe}\n\n"
-            f"🤖 <b>Ответ Макса:</b>\n{bot_answer_safe}"
-        )
-        await notify_admin(text)
+    text = (
+        f"{header}\n\n"
+        f"👤 <b>Клиент:</b> {client_label}\n"
+        f"📝 <b>Написал:</b> {client_msg_safe}\n\n"
+        f"🏷 <b>Этап:</b> {info_safe}\n\n"
+        f"🤖 <b>Ответ Макса:</b>\n{bot_answer_safe}"
+    )
+    await notify_admin(text)
 
 
-# 8. Обработчик сообщений (текст + голосовые)
+# 9. Обработчик сообщений (текст + голосовые)
 @dp.message()
 async def handle_message(message: types.Message):
     user_id = str(message.from_user.id)
@@ -234,7 +221,6 @@ async def handle_message(message: types.Message):
     conversation_id = user_conversations.get(user_id, "")
     is_first_contact = False
 
-    # Восстановление диалога после сна Render
     if not conversation_id:
         conversation_id = await get_last_conversation_id(user_id)
         if conversation_id:
@@ -251,7 +237,7 @@ async def handle_message(message: types.Message):
     payload = None
     client_msg_for_admin = ""
 
-    # --- ВЕТКА 1: ГОЛОСОВОЕ СООБЩЕНИЕ ---
+    # --- ГОЛОСОВОЕ ---
     if message.voice:
         client_msg_for_admin = "[🎤 Голосовое сообщение]"
         try:
@@ -287,7 +273,7 @@ async def handle_message(message: types.Message):
             await safe_reply(message, f"Не смог обработать голосовое: {e}")
             return
 
-    # --- ВЕТКА 2: ТЕКСТОВОЕ СООБЩЕНИЕ ---
+    # --- ТЕКСТ ---
     elif message.text:
         client_msg_for_admin = message.text
         payload = {
@@ -298,7 +284,7 @@ async def handle_message(message: types.Message):
             "user": user_id,
         }
 
-    # --- ВЕТКА 3: ВСЁ ОСТАЛЬНОЕ ---
+    # --- ОСТАЛЬНОЕ ---
     else:
         await safe_reply(
             message,
@@ -317,38 +303,27 @@ async def handle_message(message: types.Message):
         if new_conv_id:
             user_conversations[user_id] = new_conv_id
 
-        # Извлекаем служебную метку этапа [[STAGE:...]]
+        # Служебная метка от ИИ (если есть)
         stage_match = re.search(r"\[\[STAGE:(.*?)\]\]", raw_answer, flags=re.DOTALL | re.IGNORECASE)
-        stage_info = stage_match.group(1).strip() if stage_match else ""
+        stage_from_ai = stage_match.group(1).strip() if stage_match else ""
 
-        # Убираем метку из ответа клиенту
+        # Чистый ответ для клиента (без метки)
         clean_answer = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_answer, flags=re.DOTALL | re.IGNORECASE).strip()
 
-        # Отправляем клиенту чистый ответ
         if clean_answer:
             await safe_reply(message, clean_answer)
         else:
             await safe_reply(message, "Макс задумался и не смог ответить. Попробуйте еще раз.")
 
-        # --- УВЕДОМЛЕНИЯ АДМИНУ (только по чужим диалогам) ---
+        # Уведомления только по клиентам (не по тебе)
         if not is_admin:
-            fallback_reason = ""
-            lower_msg = client_msg_for_admin.lower()
-
-            if PHONE_REGEX.search(client_msg_for_admin) or EMAIL_REGEX.search(client_msg_for_admin):
-                fallback_reason = "Клиент оставил контакт"
-            elif any(k in lower_msg for k in HANDOFF_KEYWORDS):
-                fallback_reason = "Ключевые слова заявки/связи с руководителем"
-
-            if is_first_contact or stage_info or fallback_reason:
-                await send_stage_notification(
-                    user_obj=message.from_user,
-                    user_msg_text=client_msg_for_admin,
-                    clean_bot_answer=clean_answer,
-                    stage_info=stage_info,
-                    is_first_contact=is_first_contact,
-                    fallback_reason=fallback_reason
-                )
+            final_stage = classify_stage(is_first_contact, client_msg_for_admin, stage_from_ai)
+            await send_stage_notification(
+                user_obj=message.from_user,
+                user_msg_text=client_msg_for_admin,
+                clean_bot_answer=clean_answer,
+                stage_info=final_stage
+            )
 
     except Exception as e:
         await safe_reply(message, f"Ошибочка: {e}")
@@ -364,7 +339,7 @@ async def web_server():
     await site.start()
 
 
-# 9. Запуск
+# 10. Запуск
 async def main():
     if not ADMIN_ID:
         print("ВНИМАНИЕ: переменная ADMIN_ID не задана!")
