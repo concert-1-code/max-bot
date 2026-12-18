@@ -312,17 +312,20 @@ async def send_stage_notification(
     await notify_admin(text)
 
 
-# 9. Меню гайдов в приветствии
+# 9. Обновленное меню гайдов и бонусов в приветствии
 def build_start_text_for_client():
     return (
-        "Здравствуйте! 👋 Меня зовут <b>Макс</b>, я ИИ-ассистент.\n\n"
-        "Помогу подобрать услугу, подскажу стоимость и сроки, отвечу на вопросы.\n\n"
+        "👋 <b>Здравствуйте! Меня зовут Макс, я ваш ИИ-ассистент.</b>\n"
+        "━━━━━━━━━━━━━━━\n"
+        "✨ Помогу подобрать услугу, подскажу стоимость и сроки, отвечу на любые вопросы.\n\n"
         "🎁 <b>В подарок у нас есть бесплатные гайды на выбор:</b>\n"
         "1️⃣ 🌐 Гайд по созданию сайтов\n"
         "2️⃣ 🤖 Гайд по ИИ-ботам и автоматизации\n"
         "3️⃣ 🚀 Гайд по продвижению и рекламе\n\n"
-        "Напишите цифру или тему гайда, который вам интересен — сразу пришлю!\n"
-        "А если хотите обсудить проект — просто напишите, что вас интересует (текстом или голосовым)."
+        "🔥 <b>Специальное предложение для новых клиентов:</b>\n"
+        "<blockquote>📈 А еще помогу запустить <b>бесплатный трафик</b> на ваш сайт и подарю <b>бонус до 10 000 рублей</b> на первый рекламный кабинет! 💰</blockquote>\n\n"
+        "👇 <b>С чего начнём?</b>\n"
+        "Напишите цифру гайда (1, 2 или 3), чтобы я сразу его прислал, или просто опишите вашу задачу текстом / голосовым сообщением."
     )
 
 
@@ -379,11 +382,9 @@ def detect_guide_choice(text: str):
         return None
     t = text.strip().lower()
 
-    # Прямое совпадение с номером
     if t in GUIDES:
         return GUIDES[t]
 
-    # Короткое сообщение с номером или ключевым словом гайда
     if len(t) <= 50:
         for key, guide in GUIDES.items():
             if key in t.split() or t == key:
@@ -467,7 +468,6 @@ async def handle_admin_to_guest(message: types.Message, admin_text: str):
 async def handle_message(message: types.Message):
     global last_guest_id
 
-    # Игнорируем команды кроме /start (обработан выше)
     if message.text and message.text.startswith("/"):
         if message.text.startswith("/guest") and ADMIN_ID and message.from_user.id == ADMIN_ID:
             admin_text = message.text[len("/guest"):].strip()
@@ -480,7 +480,6 @@ async def handle_message(message: types.Message):
     user_id = str(message.from_user.id)
     is_admin = (ADMIN_ID is not None and message.from_user.id == ADMIN_ID)
 
-    # Если пишет БОСС — проверяем, не указание ли это для гостя
     if is_admin and message.text:
         lower = message.text.lower()
         has_action = any(k in lower for k in ADMIN_TO_GUEST_ACTIONS)
@@ -490,7 +489,6 @@ async def handle_message(message: types.Message):
             await handle_admin_to_guest(message, message.text)
             return
 
-    # Для гостей обновляем активность
     if not is_admin:
         active_guests[user_id] = {
             "name": message.from_user.full_name,
@@ -513,7 +511,6 @@ async def handle_message(message: types.Message):
     if user_id not in notified_new_users:
         notified_new_users.add(user_id)
 
-    # Проверка выбора гайда для гостя
     if not is_admin and message.text:
         chosen_guide = detect_guide_choice(message.text)
         if chosen_guide:
@@ -532,7 +529,6 @@ async def handle_message(message: types.Message):
     client_msg_for_admin = ""
     role_prefix = "[БОСС] " if is_admin else "[КЛИЕНТ] "
 
-    # --- ГОЛОСОВОЕ ---
     if message.voice:
         client_msg_for_admin = "[🎤 Голосовое сообщение]"
         try:
@@ -568,7 +564,6 @@ async def handle_message(message: types.Message):
             await safe_reply(message, f"Не смог обработать голосовое: {e}")
             return
 
-    # --- ТЕКСТ ---
     elif message.text:
         client_msg_for_admin = message.text
         payload = {
@@ -579,7 +574,6 @@ async def handle_message(message: types.Message):
             "user": user_id,
         }
 
-    # --- ОСТАЛЬНОЕ ---
     else:
         await safe_reply(
             message,
