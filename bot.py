@@ -1,6 +1,7 @@
 import os
 import io
 import re
+import time
 import html
 import asyncio
 import aiohttp
@@ -29,11 +30,16 @@ dp = Dispatcher()
 # Память для диалогов
 user_conversations = {}
 
-# Кого уже уведомляли о старте / первом сообщении
+# Учет активных гостей (не админов) для пересылки указаний от босса
+# user_id (str) -> {"name": str, "username": str, "last_seen": float}
+active_guests = {}
+last_guest_id = None
+
+# Кого уже уведомляли
 started_notified = set()
 notified_new_users = set()
 
-# Ключевые слова для этапа 3 (заявка / связь с руководителем)
+# Ключевые слова для этапа 3
 HANDOFF_KEYWORDS = [
     "руководител", "менеджер", "позвони", "перезвон", "связь", "связаться",
     "заказ", "оформить", "купить", "цена", "стоимость", "сколько стоит",
@@ -42,12 +48,47 @@ HANDOFF_KEYWORDS = [
 PHONE_REGEX = re.compile(r"(\+?\d[\d\s\-\(\)]{7,}\d)")
 EMAIL_REGEX = re.compile(r"[\w\.-]+@[\w\.-]+\.\w+")
 
+# Бесплатные гайды (замените ссылки/тексты на свои реальные!)
+GUIDES = {
+    "1": {
+        "title": "Гайд по созданию сайтов",
+        "keywords": ["1", "сайт", "лендинг", "интернет-магазин", "магазин"],
+        "text": "📘 <b>Гайд по созданию сайтов</b>\n\nСсылка на гайд: https://example.com/guide-sites\n\nЕсли появятся вопросы или захотите обсудить проект под ключ — напишите мне!"
+    },
+    "2": {
+        "title": "Гайд по ИИ-ботам и автоматизации",
+        "keywords": ["2", "бот", "ии", "нейросет", "автоматизац"],
+        "text": "📘 <b>Гайд по ИИ-ботам и автоматизации</b>\n\nСсылка на гайд: https://example.com/guide-bots\n\nЕсли хотите внедрить такого бота у себя — напишите, подскажу варианты!"
+    },
+    "3": {
+        "title": "Гайд по продвижению и рекламе",
+        "keywords": ["3", "реклам", "продвижен", "трафик", "маркетинг"],
+        "text": "📘 <b>Гайд по продвижению и рекламе</b>\n\nСсылка на гайд: https://example.com/guide-promo\n\nБуду рад помочь с настройкой рекламы и продвижением вашего проекта!"
+    },
+}
+
+# Триггеры, по которым сообщение БОССА считается указанием для гостя
+ADMIN_TO_GUEST_ACTIONS = [
+    "предложи", "напиши", "скажи", "передай", "отправь", "ответь", "сообщи",
+    "дай", "сделай предложение", "скидк", "предложить"
+]
+ADMIN_TO_GUEST_TARGETS = [
+    "гост", "клиент", "пользовател", "собеседник", "ему"
+]
+
 
 async def safe_reply(message: types.Message, text: str):
     try:
         await message.reply(text, parse_mode=ParseMode.HTML)
     except Exception:
         await message.reply(text, parse_mode=None)
+
+
+async def safe_send(chat_id, text: str):
+    try:
+        await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML)
+    except Exception:
+        await bot.send_message(chat_id=chat_id, text=text, parse_mode=None)
 
 
 # 2. Чтение потокового ответа Dify
@@ -79,7 +120,7 @@ async def stream_dify_response(payload, headers):
     return answer_text, conversation_id
 
 
-# 3. Получение последнего conversation_id из Dify (память после сна Render)
+# 3. Получение последнего conversation_id из Dify
 async def get_last_conversation_id(user_id: str) -> str:
     url = f"https://api.dify.ai/v1/conversations?user={user_id}&limit=1"
     headers = {"Authorization": f"Bearer {DIFY_API_KEY}"}
@@ -165,7 +206,7 @@ async def notify_admin(text: str):
         print(f"Ошибка отправки уведомления админу: {e}")
 
 
-# 7. Классификация этапа, если Gemini не прислал [[STAGE:...]]
+# 7. Классификация этапа
 def classify_stage(is_first_contact: bool, msg_text: str, stage_info: str) -> str:
     if stage_info:
         return stage_info
@@ -214,34 +255,48 @@ async def send_stage_notification(
     await notify_admin(text)
 
 
-# 9. Обработка /start (первое открытие бота)
+# 9. Меню гайдов в приветствии
+def build_start_text_for_client():
+    return (
+        "Здравствуйте! 👋 Меня зовут <b>Макс</b>, я ИИ-ассистент.\n\n"
+        "Помогу подобрать услугу, подскажу стоимость и сроки, отвечу на вопросы.\n\n"
+        "🎁 <b>В подарок у нас есть бесплатные гайды на выбор:</b>\n"
+        "1️⃣ Гайд по созданию сайтов\n"
+        "2️⃣ Гайд по ИИ-ботам и автоматизации\n"
+        "3️⃣ Гайд по продвижению и рекламе\n\n"
+        "Напишите цифру или тему гайда, который вам интересен — сразу пришлю!\n"
+        "А если хотите обсудить проект — просто напишите, что вас интересует (текстом или голосовым)."
+    )
+
+
+# 10. Обработка /start
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
+    global last_guest_id
+
     user_id = str(message.from_user.id)
     is_admin = (ADMIN_ID is not None and message.from_user.id == ADMIN_ID)
 
-    # Если это босс
     if is_admin:
         await safe_reply(
             message,
             "👋 <b>Привет, Босс!</b> Я на связи.\n\n"
             "Пиши мне задачи текстом или голосовым — помогу с рабочими вопросами.\n"
-            "Уведомления по клиентам и этапам их переписки будут приходить сюда же."
+            "Если напишешь, например: <i>«Предложи нашему гостю скидку 10 тысяч рублей»</i> — "
+            "я передам это последнему активному гостю."
         )
         return
 
-    # Если это клиент
-    await safe_reply(
-        message,
-        "Здравствуйте! 👋 Меня зовут <b>Макс</b>, я ИИ-ассистент.\n\n"
-        "Помогу подобрать услугу, подскажу стоимость и сроки, отвечу на вопросы.\n"
-        "Напишите, что вас интересует — текстом или голосовым сообщением. Например:\n"
-        "• «Хочу заказать сайт»\n"
-        "• «Сколько стоит разработка?»\n"
-        "• «Хочу связаться с руководителем»"
-    )
+    # Запоминаем гостя как активного
+    active_guests[user_id] = {
+        "name": message.from_user.full_name,
+        "username": message.from_user.username or "",
+        "last_seen": time.time(),
+    }
+    last_guest_id = user_id
 
-    # Уведомляем админа, что новый человек открыл бота (только один раз)
+    await safe_reply(message, build_start_text_for_client())
+
     if user_id not in started_notified:
         started_notified.add(user_id)
 
@@ -261,15 +316,131 @@ async def cmd_start(message: types.Message):
         )
 
 
-# 10. Обработчик сообщений (текст + голосовые)
+# 11. Проверка: выбрал ли гость гайд
+def detect_guide_choice(text: str):
+    if not text:
+        return None
+    t = text.strip().lower()
+
+    # Прямое совпадение с номером
+    if t in GUIDES:
+        return GUIDES[t]
+
+    # Короткое сообщение с ключевым словом гайда
+    if len(t) <= 40:
+        for guide in GUIDES.values():
+            for kw in guide["keywords"]:
+                if kw == "1" or kw == "2" or kw == "3":
+                    continue
+                if kw in t:
+                    return guide
+    return None
+
+
+# 12. Пересылка указания от босса гостю
+async def handle_admin_to_guest(message: types.Message, admin_text: str):
+    global last_guest_id
+
+    if not last_guest_id or last_guest_id not in active_guests:
+        await safe_reply(
+            message,
+            "⚠️ Сейчас нет активных гостей, кому можно передать предложение. "
+            "Дождись, пока кто-нибудь напишет боту, и повтори."
+        )
+        return
+
+    guest_id = last_guest_id
+    guest_info = active_guests.get(guest_id, {})
+    guest_name = guest_info.get("name", "Гость")
+
+    guest_conv_id = user_conversations.get(guest_id, "")
+    if not guest_conv_id:
+        guest_conv_id = await get_last_conversation_id(guest_id)
+        if guest_conv_id:
+            user_conversations[guest_id] = guest_conv_id
+
+    payload = {
+        "inputs": {},
+        "query": (
+            f"[УКАЗАНИЕ РУКОВОДИТЕЛЯ ДЛЯ КЛИЕНТА]: {admin_text}. "
+            "Сформулируй одно короткое вежливое сообщение для этого клиента, "
+            "чтобы передать ему это предложение от лица компании. "
+            "Не упоминай, что это указание руководителя, просто сделай красивое предложение."
+        ),
+        "response_mode": "streaming",
+        "conversation_id": guest_conv_id,
+        "user": guest_id,
+    }
+    headers = {
+        "Authorization": f"Bearer {DIFY_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        raw_answer, new_conv_id = await stream_dify_response(payload, headers)
+        if new_conv_id:
+            user_conversations[guest_id] = new_conv_id
+
+        clean_answer = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_answer, flags=re.DOTALL | re.IGNORECASE).strip()
+
+        if not clean_answer:
+            await safe_reply(message, "⚠️ Dify не вернул текст для гостя. Попробуй ещё раз.")
+            return
+
+        await safe_send(chat_id=guest_id, text=clean_answer)
+
+        # Обновляем активность гостя
+        if guest_id in active_guests:
+            active_guests[guest_id]["last_seen"] = time.time()
+
+        await notify_admin(
+            f"✅ <b>ПРЕДЛОЖЕНИЕ ОТПРАВЛЕНО ГОСТЮ</b>\n\n"
+            f"👤 <b>Кому:</b> {html.escape(guest_name)} (ID: <code>{guest_id}</code>)\n"
+            f"📝 <b>Твоё указание:</b> {html.escape(admin_text)}\n\n"
+            f"🤖 <b>Отправлено гостю:</b>\n{html.escape(clean_answer)}"
+        )
+
+    except Exception as e:
+        await safe_reply(message, f"Ошибка при отправке гостю: {e}")
+
+
+# 13. Обработчик сообщений
 @dp.message()
 async def handle_message(message: types.Message):
-    # Игнорируем любые команды вроде /help, /start и т.д.
+    global last_guest_id
+
+    # Игнорируем команды кроме /start (обработан выше)
     if message.text and message.text.startswith("/"):
+        # Поддержка явной команды /guest <текст> для админа
+        if message.text.startswith("/guest") and ADMIN_ID and message.from_user.id == ADMIN_ID:
+            admin_text = message.text[len("/guest"):].strip()
+            if admin_text:
+                await handle_admin_to_guest(message, admin_text)
+            else:
+                await safe_reply(message, "Использование: <code>/guest Предложи гостю скидку 10 000 рублей</code>")
         return
 
     user_id = str(message.from_user.id)
     is_admin = (ADMIN_ID is not None and message.from_user.id == ADMIN_ID)
+
+    # Если пишет БОСС — проверяем, не указание ли это для гостя
+    if is_admin and message.text:
+        lower = message.text.lower()
+        has_action = any(k in lower for k in ADMIN_TO_GUEST_ACTIONS)
+        has_target = any(k in lower for k in ADMIN_TO_GUEST_TARGETS)
+
+        if has_action and has_target:
+            await handle_admin_to_guest(message, message.text)
+            return
+
+    # Для гостей обновляем активность
+    if not is_admin:
+        active_guests[user_id] = {
+            "name": message.from_user.full_name,
+            "username": message.from_user.username or "",
+            "last_seen": time.time(),
+        }
+        last_guest_id = user_id
 
     conversation_id = user_conversations.get(user_id, "")
     is_first_contact = False
@@ -284,6 +455,19 @@ async def handle_message(message: types.Message):
 
     if user_id not in notified_new_users:
         notified_new_users.add(user_id)
+
+    # Проверка выбора гайда для гостя
+    if not is_admin and message.text:
+        chosen_guide = detect_guide_choice(message.text)
+        if chosen_guide:
+            await safe_reply(message, chosen_guide["text"])
+            await send_stage_notification(
+                user_obj=message.from_user,
+                user_msg_text=f"[Выбор бесплатного гайда] {message.text}",
+                clean_bot_answer=f"Выдан: {chosen_guide['title']}",
+                stage_info="2 | Этап: Консультация / предложение (выбран гайд)"
+            )
+            return
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
 
@@ -357,11 +541,9 @@ async def handle_message(message: types.Message):
         if new_conv_id:
             user_conversations[user_id] = new_conv_id
 
-        # Служебная метка от ИИ (если есть)
         stage_match = re.search(r"\[\[STAGE:(.*?)\]\]", raw_answer, flags=re.DOTALL | re.IGNORECASE)
         stage_from_ai = stage_match.group(1).strip() if stage_match else ""
 
-        # Чистый ответ для клиента (без метки)
         clean_answer = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_answer, flags=re.DOTALL | re.IGNORECASE).strip()
 
         if clean_answer:
@@ -369,7 +551,6 @@ async def handle_message(message: types.Message):
         else:
             await safe_reply(message, "Макс задумался и не смог ответить. Попробуйте еще раз.")
 
-        # Уведомления только по клиентам (не по тебе)
         if not is_admin:
             final_stage = classify_stage(is_first_contact, client_msg_for_admin, stage_from_ai)
             await send_stage_notification(
@@ -393,7 +574,7 @@ async def web_server():
     await site.start()
 
 
-# 11. Запуск
+# 14. Запуск
 async def main():
     if not ADMIN_ID:
         print("ВНИМАНИЕ: переменная ADMIN_ID не задана!")
