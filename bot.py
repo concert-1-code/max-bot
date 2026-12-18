@@ -312,7 +312,7 @@ async def send_stage_notification(
     await notify_admin(text)
 
 
-# 9. Обновленное меню гайдов и бонусов в приветствии
+# 9. Приветствие с гайдами и бонусом
 def build_start_text_for_client():
     return (
         "👋 <b>Здравствуйте! Меня зовут Макс, я ваш ИИ-ассистент.</b>\n"
@@ -347,7 +347,6 @@ async def cmd_start(message: types.Message):
         )
         return
 
-    # Запоминаем гостя как активного
     active_guests[user_id] = {
         "name": message.from_user.full_name,
         "username": message.from_user.username or "",
@@ -376,24 +375,33 @@ async def cmd_start(message: types.Message):
         )
 
 
-# 11. Проверка: выбрал ли гость гайд
+# 11. Выбор гайда ТОЛЬКО по цифре или явному запросу («скинь гайд...»)
 def detect_guide_choice(text: str):
     if not text:
         return None
+
     t = text.strip().lower()
+    t_clean = re.sub(r"[^\w\s]", "", t).strip()
 
-    if t in GUIDES:
-        return GUIDES[t]
+    # 1. Точный выбор цифрой: "1", "2", "3"
+    if t_clean in GUIDES:
+        return GUIDES[t_clean]
 
-    if len(t) <= 50:
-        for key, guide in GUIDES.items():
-            if key in t.split() or t == key:
+    # 2. Явный запрос гайда (должно быть слово гайд/пособие/инструкция/материал)
+    guide_intent_words = ["гайд", "пособие", "инструкц", "руководств", "материал"]
+    if not any(w in t_clean for w in guide_intent_words):
+        return None
+
+    # Если явно попросили гайд, ищем номер или тему
+    for key, guide in GUIDES.items():
+        if key in t_clean.split():
+            return guide
+        for kw in guide["keywords"]:
+            if kw in ("1", "2", "3"):
+                continue
+            if kw in t_clean:
                 return guide
-            for kw in guide["keywords"]:
-                if kw in ("1", "2", "3"):
-                    continue
-                if kw in t:
-                    return guide
+
     return None
 
 
@@ -511,6 +519,7 @@ async def handle_message(message: types.Message):
     if user_id not in notified_new_users:
         notified_new_users.add(user_id)
 
+    # Гайд отправляем ТОЛЬКО если выбрали цифру или явно попросили гайд
     if not is_admin and message.text:
         chosen_guide = detect_guide_choice(message.text)
         if chosen_guide:
