@@ -18,6 +18,7 @@ from aiohttp import web
 # Берем ключи из настроек Render (Environment Variables)
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DIFY_API_KEY = os.getenv("DIFY_API_KEY")
+BRIDGE_WEBHOOK_SECRET = os.getenv("BRIDGE_WEBHOOK_SECRET")
 
 # ID администратора (из Render или запасной вариант)
 ADMIN_ID_RAW = os.getenv("ADMIN_ID", "1162107284")
@@ -624,10 +625,170 @@ async def handle_message(message: types.Message):
         await safe_reply(message, f"Ошибочка: {e}")
 
 
-# Фейковый сайт для Render (health-check)
+
+# Чат сайта: браузер обращается к Render, а Render безопасно вызывает Dify API.
+SITE_ALLOWED_ORIGINS = {
+    "https://fest-vedu.ru",
+    "https://www.fest-vedu.ru",
+}
+
+def _site_cors_headers(request):
+    origin = request.headers.get("Origin", "")
+    headers = {"Vary": "Origin"}
+    if origin in SITE_ALLOWED_ORIGINS:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
+        headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return headers
+
+async def site_chat_options(request: web.Request):
+    return web.Response(status=204, headers=_site_cors_headers(request))
+
+async def site_chat(request: web.Request):
+    headers_out = _site_cors_headers(request)
+    origin = request.headers.get("Origin", "")
+    if origin not in SITE_ALLOWED_ORIGINS:
+        return web.json_response({"ok": False, "error": "Origin not allowed"}, status=403, headers=headers_out)
+    if not DIFY_API_KEY:
+        return web.json_response({"ok": False, "error": "DIFY_API_KEY is not configured"}, status=503, headers=headers_out)
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Expected JSON"}, status=400, headers=headers_out)
+
+    query = str(data.get("message", "")).strip()[:6000]
+    visitor_id = re.sub(r"[^a-zA-Z0-9_\-]", "", str(data.get("visitor_id", "")))[:100]
+    conversation_id = str(data.get("conversation_id", "")).strip()[:200]
+    visitor_name = str(data.get("visitor_name", "Посетитель сайта")).strip()[:120]
+    if not query or not visitor_id:
+        return web.json_response({"ok": False, "error": "message and visitor_id are required"}, status=400, headers=headers_out)
+
+    dify_payload = {
+        "inputs": {},
+        "query": query,
+        "response_mode": "streaming",
+        "user": "site_" + visitor_id,
+    }
+    if conversation_id:
+        dify_payload["conversation_id"] = conversation_id
+    dify_headers = {
+        "Authorization": f"Bearer {DIFY_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    answer_parts = []
+    new_conversation_id = conversation_id
+    try:
+        timeout = aiohttp.ClientTimeout(total=150)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://api.dify.ai/v1/chat-messages",
+                json=dify_payload,
+                headers=dify_headers,
+            ) as resp:
+                if resp.status != 200:
+                    detail = (await resp.text())[:1000]
+                    return web.json_response({"ok": False, "error": f"Dify API {resp.status}: {detail}"}, status=502, headers=headers_out)
+                async for raw_line in resp.content:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    raw_event = line[5:].strip()
+                    if raw_event == "[DONE]":
+                        break
+                    try:
+                        event = json.loads(raw_event)
+                    except json.JSONDecodeError:
+                        continue
+                    if event.get("conversation_id"):
+                        new_conversation_id = event["conversation_id"]
+                    if event.get("event") in ("agent_message", "message"):
+                        piece = event.get("answer", "")
+                        if piece:
+                            answer_parts.append(piece)
+                    if event.get("event") == "message_end" and event.get("conversation_id"):
+                        new_conversation_id = event["conversation_id"]
+    except asyncio.TimeoutError:
+        return web.json_response({"ok": False, "error": "Dify response timed out"}, status=504, headers=headers_out)
+    except Exception as exc:
+        print("Ошибка чата сайта:", repr(exc))
+        return web.json_response({"ok": False, "error": "Chat service temporarily unavailable"}, status=502, headers=headers_out)
+
+    answer = "".join(answer_parts).strip()
+    if not answer:
+        answer = "Не удалось получить ответ. Попробуйте ещё раз."
+
+    stage = classify_stage(not bool(conversation_id), query, "")
+    notification = (
+        "🌐 <b>СООБЩЕНИЕ С САЙТА</b>\n\n"
+        f"👤 <b>Посетитель:</b> {html.escape(visitor_name)}\n"
+        f"🆔 <b>ID:</b> <code>{html.escape(visitor_id)}</code>\n"
+        f"💬 <b>Диалог:</b> <code>{html.escape(str(new_conversation_id or '—'))}</code>\n\n"
+        f"📝 <b>Сообщение:</b>\n{html.escape(query[:2500])}\n\n"
+        f"🤖 <b>Макс:</b>\n{html.escape(answer[:3000])}\n\n"
+        f"🏷 <b>Этап:</b> {html.escape(stage)}"
+    )
+    await notify_admin(notification)
+    return web.json_response(
+        {"ok": True, "answer": answer, "conversation_id": new_conversation_id},
+        headers=headers_out,
+    )
+
+# Уведомления о сообщениях из веб-чата Dify на сайте.
+# Dify должен отправлять POST на /dify-notify с заголовком X-Bridge-Secret.
+async def dify_notify(request: web.Request):
+    if not BRIDGE_WEBHOOK_SECRET:
+        return web.json_response({"ok": False, "error": "BRIDGE_WEBHOOK_SECRET is not configured"}, status=503)
+
+    supplied_secret = request.headers.get("X-Bridge-Secret", "")
+    if not supplied_secret or not __import__("hmac").compare_digest(supplied_secret, BRIDGE_WEBHOOK_SECRET):
+        return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Expected JSON"}, status=400)
+
+    visitor = str(payload.get("visitor_name") or payload.get("user") or "Посетитель сайта")[:200]
+    visitor_id = str(payload.get("visitor_id") or payload.get("user_id") or "не указан")[:200]
+    conversation_id = str(payload.get("conversation_id") or "не указан")[:200]
+    user_message = str(payload.get("message") or payload.get("query") or "")[:3000]
+    bot_answer = str(payload.get("answer") or payload.get("response") or "")[:4000]
+    stage = str(payload.get("stage") or "2 | Этап: Консультация / предложение")[:300]
+
+    if not user_message and not bot_answer:
+        return web.json_response({"ok": False, "error": "message/query or answer/response is required"}, status=400)
+
+    stage_lower = stage.lower()
+    if stage_lower.startswith("3") or "заявк" in stage_lower or "контакт" in stage_lower:
+        header = "🔥 <b>САЙТ — ЭТАП 3: ЗАЯВКА / КОНТАКТ</b>"
+    elif stage_lower.startswith("1") or "начало" in stage_lower:
+        header = "🟢 <b>САЙТ — НОВЫЙ ДИАЛОГ</b>"
+    else:
+        header = "📌 <b>САЙТ — КОНСУЛЬТАЦИЯ</b>"
+
+    message_text = (
+        f"{header}\n\n"
+        f"🌐 <b>Источник:</b> сайт fest-vedu.ru\n"
+        f"👤 <b>Посетитель:</b> {html.escape(visitor)}\n"
+        f"🆔 <b>ID посетителя:</b> <code>{html.escape(visitor_id)}</code>\n"
+        f"💬 <b>ID диалога:</b> <code>{html.escape(conversation_id)}</code>\n\n"
+        f"📝 <b>Сообщение:</b>\n{html.escape(user_message or '—')}\n\n"
+        f"🤖 <b>Ответ Макса:</b>\n{html.escape(bot_answer or '—')}\n\n"
+        f"🏷 <b>Этап:</b> {html.escape(stage)}"
+    )
+    await notify_admin(message_text)
+    return web.json_response({"ok": True})
+
+
+# Сервер Render: health-check + endpoint для уведомлений сайта.
 async def web_server():
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="Bot is alive!"))
+    app.router.add_post("/dify-notify", dify_notify)
+    app.router.add_options("/site-chat", site_chat_options)
+    app.router.add_post("/site-chat", site_chat)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080)))
