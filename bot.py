@@ -15,19 +15,15 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart
 from aiohttp import web
 
-# Берем ключи из настроек Render (Environment Variables)
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DIFY_API_KEY = os.getenv("DIFY_API_KEY")
 BRIDGE_WEBHOOK_SECRET = os.getenv("BRIDGE_WEBHOOK_SECRET")
 
-# ID администратора
 ADMIN_ID_RAW = os.getenv("ADMIN_ID", "1162107284")
 ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW and str(ADMIN_ID_RAW).isdigit() else 1162107284
 
-# Файл базы
 DATA_FILE = os.getenv("DATA_FILE", "bot_data.json")
 
-# 1. Бот и диспетчер
 bot = Bot(token=TELEGRAM_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
@@ -37,7 +33,6 @@ last_guest_id = None
 started_notified = set()
 notified_new_users = set()
 
-# ================== БАЗА / СТАТИСТИКА / РАССЫЛКА ==================
 state = {
     "tg_users": {},
     "site_visitors": {},
@@ -199,36 +194,50 @@ async def broadcast_to_tg(text: str, only_active_hours: int = 0):
     return sent, failed, blocked
 
 
+def md_to_html(text: str) -> str:
+    if not text:
+        return text
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
+
+
 def detect_admin_natural(text: str):
-    t = (text or "").strip().lower()
+    t = (text or "").lower().replace("ё", "е")
+    t = re.sub(r"[^\w\s:—\-]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
     if not t:
         return None, ""
 
-    stats_words = [
-        "статистик", "стата", "цифры", "отчет", "отчёт",
-        "сколько людей", "сколько пользователей", "сколько человек",
-        "сколько в боте", "показатели"
-    ]
-    if any(w in t for w in stats_words):
-        return "stats", ""
-
-    active_words = ["кто на связи", "активные", "список активных", "кто писал", "кто недавно"]
-    if any(w in t for w in active_words):
-        return "active", ""
-
-    if any(w in t for w in ["рассылка", "разошли", "отправь всем", "сообщение всем", "промо"]):
+    promo_triggers = ("рассылк", "разошли", "отправь всем", "сообщение всем", "сделай промо", "запусти промо")
+    if any(w in t for w in promo_triggers):
         m = re.search(r"[:—\-]\s*(.+)", text, flags=re.DOTALL)
         payload = m.group(1).strip() if m else ""
         if not payload:
             cleaned = re.sub(
-                r"(сделай|запусти|отправь|разошли|рассылк[ауи]?|всем|активным|тёплым|теплым|промо|сообщение)",
+                r"(сделай|запусти|отправь|разошли|рассылк\w*|всем|активным|теплым|промо|сообщение)",
                 " ", text, flags=re.IGNORECASE
             )
             cleaned = re.sub(r"\s+", " ", cleaned).strip(" :—-")
             if len(cleaned) >= 3:
                 payload = cleaned
-        only_active = any(w in t for w in ["активн", "тёпл", "тепл", "на связи"])
+        only_active = any(w in t for w in ("активн", "тепл", "на связи", "онлайн"))
         return ("promo_active" if only_active else "promo"), payload
+
+    stats_triggers = (
+        "статистик", "стата", "отчет", "показател",
+        "сколько всего", "сколько людей в боте", "сколько человек в боте",
+        "сколько пользователей", "сколько в боте", "по этапам",
+    )
+    if any(w in t for w in stats_triggers):
+        return "stats", ""
+
+    has_people = any(w in t for w in ("люд", "человек", "пользовател", "клиент", "гост", "онлайн"))
+    has_online = any(w in t for w in ("на связи", "онлайн", "активн", "сейчас", "ща", "счас"))
+    has_qty = any(w in t for w in ("сколько", "кто", "список", "покажи"))
+    if (has_online and (has_qty or has_people)) or ("кто на связи" in t):
+        return "active", ""
+
+    if "сколько" in t and any(w in t for w in ("люд", "человек", "пользовател", "клиент", "гост")):
+        return "active", ""
 
     return None, ""
 
@@ -244,7 +253,7 @@ EMAIL_REGEX = re.compile(r"[\w\.-]+@[\w\.-]+\.\w+")
 GUIDES = {
     "1": {
         "title": "Гайд по созданию сайтов",
-        "keywords": ["1", "сайт", "лендинг", "интернет-магазин", "магазин"],
+        "keywords": ["1", "сайт", "лендинг", "интернет-магазин", "магазин", "веб"],
         "text": (
             "🌐 <b>ГАЙД: С чего начать создание сайта</b>\n"
             "━━━━━━━━━━━━━━━\n"
@@ -274,7 +283,7 @@ GUIDES = {
     },
     "2": {
         "title": "Гайд по ИИ-ботам и автоматизации",
-        "keywords": ["2", "бот", "ии", "нейросет", "автоматизац"],
+        "keywords": ["2", "бот", "ии", "нейросет", "автоматизац", "чатбот", "ассистент"],
         "text": (
             "🤖 <b>ГАЙД: ИИ-боты и автоматизация в бизнесе</b>\n"
             "━━━━━━━━━━━━━━━\n"
@@ -294,7 +303,7 @@ GUIDES = {
     },
     "3": {
         "title": "Гайд по продвижению и рекламе",
-        "keywords": ["3", "реклам", "продвижен", "трафик", "маркетинг"],
+        "keywords": ["3", "реклам", "продвижен", "трафик", "маркетинг", "окупаем", "бюджет", "директ", "калькулятор"],
         "text": (
             "🚀 <b>ГАЙД: Как получать заявки с рекламы без слива бюджета</b>\n"
             "━━━━━━━━━━━━━━━\n"
@@ -327,6 +336,7 @@ ADMIN_TO_GUEST_TARGETS = [
 
 
 async def safe_reply(message: types.Message, text: str):
+    text = md_to_html(text)
     try:
         await message.reply(text, parse_mode=ParseMode.HTML)
     except Exception:
@@ -334,6 +344,7 @@ async def safe_reply(message: types.Message, text: str):
 
 
 async def safe_send(chat_id, text: str):
+    text = md_to_html(text)
     try:
         await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML)
     except Exception:
@@ -457,6 +468,7 @@ async def notify_admin(text: str):
     if not ADMIN_ID:
         print("ADMIN_ID не задан! Уведомление не отправлено.")
         return
+    text = md_to_html(text)
     try:
         chunks = [text[i:i + 3800] for i in range(0, len(text), 3800)]
         for chunk in chunks:
@@ -582,6 +594,17 @@ async def cmd_start(message: types.Message):
         )
 
 
+def extract_guide_by_text(text: str):
+    t = (text or "").lower()
+    if any(k in t for k in ["окупаем", "бюджет", "реклам", "директ", "продвижен", "трафик", "маркетинг", "калькулятор"]):
+        return GUIDES["3"]
+    if any(k in t for k in ["сайт", "лендинг", "магазин", "веб"]):
+        return GUIDES["1"]
+    if any(k in t for k in ["бот", "ии", "нейросет", "автоматизац", "чатбот", "ассистент"]):
+        return GUIDES["2"]
+    return GUIDES["3"]
+
+
 def detect_guide_choice(text: str):
     if not text:
         return None
@@ -605,7 +628,7 @@ def detect_guide_choice(text: str):
             if kw in t_clean:
                 return guide
 
-    return None
+    return extract_guide_by_text(t_clean)
 
 
 async def handle_admin_to_guest(message: types.Message, admin_text: str):
@@ -896,6 +919,10 @@ async def handle_message(message: types.Message):
 
         clean_answer = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_answer, flags=re.DOTALL | re.IGNORECASE).strip()
 
+        if clean_answer and ("[ссылка на гайд]" in clean_answer.lower() or "ссылка на гайд" in clean_answer.lower()):
+            g = extract_guide_by_text(client_msg_for_admin + " " + clean_answer)
+            clean_answer = g["text"]
+
         if clean_answer:
             await safe_reply(message, clean_answer)
         else:
@@ -914,7 +941,6 @@ async def handle_message(message: types.Message):
         await safe_reply(message, f"Ошибочка: {e}")
 
 
-# ================== ВЕБ-СЕРВЕР RENDER ==================
 SITE_ALLOWED_ORIGINS = {
     "https://fest-vedu.ru",
     "https://www.fest-vedu.ru",
