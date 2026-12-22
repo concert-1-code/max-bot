@@ -27,8 +27,9 @@ ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW and str(ADMIN_ID_RAW).isdigit() els
 bot = Bot(token=TELEGRAM_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
-# Память для диалогов
+# Память для диалогов и последнего ответа (для контекста гайдов)
 user_conversations = {}
+user_last_bot_answer = {}
 
 # Файл для сохранения базы подписчиков
 SUBSCRIBERS_FILE = "subscribers.json"
@@ -51,36 +52,36 @@ HANDOFF_KEYWORDS = [
 PHONE_REGEX = re.compile(r"(\+?\d[\d\s\-\(\)]{7,}\d)")
 EMAIL_REGEX = re.compile(r"[\w\.-]+@[\w\.-]+\.\w+")
 
-# Бесплатные гайды
+# Бесплатные гайды (тёплое оформление, без blockquote и без ссылок)
 GUIDES = {
     "1": {
         "title": "Гайд по созданию сайтов",
-        "keywords": ["1", "сайт", "лендинг", "интернет-магазин", "магазин"],
+        "keywords": ["1", "сайт", "лендинг", "интернет-магазин", "магазин", "свадеб"],
         "text": (
             "🌐 <b>ГАЙД: С чего начать создание сайта</b>\n"
-            "━━━━━━━━━━━━━━━\n"
-            "Чтобы сайт приносил заявки, а не просто «существовал в интернете», важно пройти 4 ключевых шага 👇\n\n"
+            "🧡━━━━━━━━━━━━━━━🧡\n"
+            "✨ Чтобы сайт приносил заявки, а не просто «существовал в интернете», важно пройти 4 ключевых шага 👇\n\n"
             "🎯 <b>1. Цель и тип сайта</b>\n"
-            "<blockquote>От цели зависит всё: структура, дизайн и бюджет.</blockquote>\n"
-            "▪️ <b>Лендинг</b> — быстрая заявка на одну услугу.\n"
-            "▪️ <b>Многостраничник</b> — несколько услуг и солидный имидж.\n"
-            "▪️ <b>Интернет-магазин</b> — продажа товаров онлайн.\n\n"
+            "🔥 <i>От цели зависит всё: структура, дизайн и бюджет.</i>\n"
+            "🌟 <b>Лендинг</b> — быстрая заявка на одну услугу.\n"
+            "🌟 <b>Многостраничник</b> — несколько услуг и солидный имидж.\n"
+            "🌟 <b>Интернет-магазин</b> — продажа товаров онлайн.\n\n"
             "🧩 <b>2. Структура</b>\n"
             "Рабочая схема, которая ведёт к заявке:\n"
             "<code>Главная → Услуги → Цены → Кейсы → Отзывы → Контакты</code>\n"
-            "Чем проще найти ответ и оставить заявку — тем выше конверсия 📈\n\n"
+            "📈 Чем проще найти ответ и оставить заявку — тем выше конверсия\n\n"
             "✍️ <b>3. Контент</b>\n"
             "Подготовьте заранее, чтобы ускорить запуск в 2–3 раза:\n"
-            "▫️ описание услуг простыми словами;\n"
-            "▫️ 5–10 примеров работ;\n"
-            "▫️ ответы на частые вопросы;\n"
-            "▫️ фото/логотип.\n\n"
+            "🧡 описание услуг простыми словами;\n"
+            "🧡 5–10 примеров работ;\n"
+            "🧡 ответы на частые вопросы;\n"
+            "🧡 фото/логотип.\n\n"
             "⚡ <b>4. Техника и заявки</b>\n"
-            "▫️ быстрая загрузка (особенно на мобильных);\n"
-            "▫️ кнопки/форма связи на каждом экране;\n"
-            "▫️ уведомления о заявках туда, где вы реально читаете (Telegram/почта).\n\n"
-            "<blockquote>⚠️ <b>Частая ошибка:</b> красивый дизайн без понятной структуры и призыва к действию.</blockquote>\n\n"
-            "👉 <b>Какой этап у вас сейчас?</b> Только идея или уже есть структура? Напишите мне — подскажу оптимальный вариант под вашу задачу!"
+            "☀️ быстрая загрузка (особенно на мобильных);\n"
+            "☀️ кнопки/форма связи на каждом экране;\n"
+            "☀️ уведомления о заявках туда, где вы реально читаете (Telegram/почта).\n\n"
+            "🔥 <b>Частая ошибка:</b> <i>красивый дизайн без понятной структуры и призыва к действию.</i>\n\n"
+            "👉 <b>Какой этап у вас сейчас?</b> Только идея или уже есть структура? Напишите мне — подскажу оптимальный вариант под вашу задачу! 💛"
         )
     },
     "2": {
@@ -88,42 +89,46 @@ GUIDES = {
         "keywords": ["2", "бот", "ии", "нейросет", "автоматизац"],
         "text": (
             "🤖 <b>ГАЙД: ИИ-боты и автоматизация в бизнесе</b>\n"
-            "━━━━━━━━━━━━━━━\n"
-            "ИИ-ассистент в Telegram или на сайте закрывает рутину и не даёт терять клиентов 24/7, даже когда вы заняты 🕒\n\n"
+            "🧡━━━━━━━━━━━━━━━🧡\n"
+            "✨ ИИ-ассистент в Telegram или на сайте закрывает рутину и не даёт терять клиентов 24/7, даже когда вы заняты 🕒\n\n"
             "💡 <b>Где бот реально экономит время:</b>\n"
-            "▪️ <b>Консультация 24/7</b> — отвечает на вопросы, пока вы спите.\n"
-            "▪️ <b>Сбор заявок</b> — сам узнаёт имя, телефон и удобное время.\n"
-            "▪️ <b>Полезные материалы</b> — гайды, прайсы и условия в пару кликов.\n"
-            "▪️ <b>Подогрев клиента</b> — ведёт диалог до связи с руководителем.\n\n"
+            "🌟 <b>Консультация 24/7</b> — отвечает на вопросы, пока вы спите.\n"
+            "🌟 <b>Сбор заявок</b> — сам узнаёт имя, телефон и удобное время.\n"
+            "🌟 <b>Полезные материалы</b> — гайды, прайсы и условия в пару кликов.\n"
+            "🌟 <b>Подогрев клиента</b> — ведёт диалог до связи с руководителем.\n\n"
             "🛠️ <b>Из чего состоит запуск:</b>\n"
-            "<code>1. Сценарий + база знаний (что бот знает и умеет)</code>\n"
-            "<code>2. Подключение ИИ-модели и логики диалога</code>\n"
-            "<code>3. Интеграция с Telegram/сайтом + уведомления менеджеру</code>\n\n"
-            "<blockquote>⚠️ <b>Главная ошибка:</b> делать «просто отвечалку». Сильный бот — это воронка: приветствие → польза/гайд → задача → контакт.</blockquote>\n\n"
-            "🚀 <b>Хотите понять, что автоматизировать первым?</b> Напишите, чем занимаетесь — предложу простой и быстрый старт!"
+            "☀️ <code>1. Сценарий + база знаний (что бот знает и умеет)</code>\n"
+            "☀️ <code>2. Подключение ИИ-модели и логики диалога</code>\n"
+            "☀️ <code>3. Интеграция с Telegram/сайтом + уведомления менеджеру</code>\n\n"
+            "🔥 <b>Главная ошибка:</b> <i>делать «просто отвечалку». Сильный бот — это воронка: приветствие → польза/гайд → задача → контакт.</i>\n\n"
+            "🚀 <b>Хотите понять, что автоматизировать первым?</b> Напишите, чем занимаетесь — предложу простой и быстрый старт! 💛"
         )
     },
     "3": {
-        "title": "Гайд по продвижению и рекламе",
-        "keywords": ["3", "реклам", "продвижен", "трафик", "маркетинг"],
+        "title": "Гайд по рекламе и расчёту окупаемости",
+        "keywords": [
+            "3", "реклам", "продвижен", "трафик", "маркетинг",
+            "окупаем", "расчет", "расчёт", "бюджет", "cpl", "ctr"
+        ],
         "text": (
-            "🚀 <b>ГАЙД: Как получать заявки с рекламы без слива бюджета</b>\n"
-            "━━━━━━━━━━━━━━━\n"
-            "Чтобы реклама окупалась, недостаточно «запустить объявление». Держите 3 опоры 📊\n\n"
+            "🚀 <b>ГАЙД: Реклама и расчёт окупаемости без слива бюджета</b>\n"
+            "🧡━━━━━━━━━━━━━━━🧡\n"
+            "✨ Чтобы реклама окупалась, недостаточно «запустить объявление». Держите 3 тёплые опоры 📊\n\n"
             "🎯 <b>1. Оффер (предложение)</b>\n"
-            "<blockquote>Люди кликают не на «услуги», а на решение своей проблемы.</blockquote>\n"
-            "▪️ «Сайт под ключ за 7 дней»\n"
-            "▪️ «Бесплатный разбор вашей идеи»\n"
-            "▪️ «Гайд + консультация бесплатно»\n\n"
+            "🔥 <i>Люди кликают не на «услуги», а на решение своей проблемы.</i>\n"
+            "🌟 «Сайт под ключ за 7 дней»\n"
+            "🌟 «Бесплатный разбор вашей идеи»\n"
+            "🌟 «Гайд + консультация бесплатно»\n\n"
             "🌀 <b>2. Воронка</b>\n"
-            "<code>Реклама → Понятный блок на сайте → Быстрый контакт (чат/кнопка)</code>\n"
+            "☀️ <code>Реклама → Понятный блок на сайте → Быстрый контакт (чат/кнопка)</code>\n"
             "Если после клика человек не понимает, что делать дальше — бюджет сгорает 🔥\n\n"
-            "📈 <b>3. Метрики, за которыми следим</b>\n"
-            "▪️ <b>CTR</b> — цепляет ли объявление.\n"
-            "▪️ <b>CPL</b> — стоимость одного контакта/заявки.\n"
-            "▪️ <b>Конверсия</b> — сколько заявок доходит до цели.\n\n"
-            "<blockquote>⚠️ <b>Частая ошибка:</b> менять всё сразу. Тестируйте по одному элементу: заголовок → оффер → кнопку.</blockquote>\n\n"
-            "👉 <b>Планируете рекламу с нуля или хотите перезапустить текущую?</b> Напишите, что уже пробовали — дам пару практических идей!"
+            "📈 <b>3. Метрики и окупаемость</b>\n"
+            "🌟 <b>CTR</b> — цепляет ли объявление.\n"
+            "🌟 <b>CPL</b> — стоимость одного контакта/заявки.\n"
+            "🌟 <b>Конверсия</b> — сколько заявок доходит до цели.\n"
+            "🌟 <b>Окупаемость (ROMI)</b> — сколько дохода приносит каждый вложенный рубль.\n\n"
+            "🔥 <b>Частая ошибка:</b> <i>менять всё сразу. Тестируйте по одному элементу: заголовок → оффер → кнопку.</i>\n\n"
+            "👉 <b>Планируете рекламу с нуля или хотите перезапустить текущую?</b> Напишите, что уже пробовали — дам пару практических идей! 💛"
         )
     },
 }
@@ -245,7 +250,7 @@ def format_subscribers_report(days: int = SUBSCRIBERS_DAYS):
     if not active:
         return f"📭 За последние {days} дней подписчиков пока нет."
 
-    lines = [f"🟢 <b>Подписчики за {days} дней ({len(active)})</b>\n"]
+    lines = [f"🧡 <b>Подписчики за {days} дней ({len(active)})</b> 🧡\n"]
     now = time.time()
 
     for rec in active:
@@ -264,7 +269,7 @@ def format_subscribers_report(days: int = SUBSCRIBERS_DAYS):
         contact = rec.get("contact") or "—"
 
         lines.append(
-            f"👤 <b>{html.escape(str(display_name))}</b> ({html.escape(username)}, ID: <code>{uid}</code>)\n"
+            f"🌟 <b>{html.escape(str(display_name))}</b> ({html.escape(username)}, ID: <code>{uid}</code>)\n"
             f"   ⏱ {ago} | 🏷 {html.escape(str(stage))} | 📞 {html.escape(str(contact))}"
         )
 
@@ -285,11 +290,13 @@ def is_admin_stats_query(text: str) -> bool:
     return any(tr in t for tr in triggers)
 
 
-# === АВТО-УКРАШЕНИЕ ЛЮБОГО ОТВЕТА ИИ ===
+# === АВТО-УКРАШЕНИЕ (ТЁПЛОЕ, БЕЗ КРАСНЫХ ЛИНИЙ BLOCKQUOTE) ===
 
 EMOJI_HAS = re.compile(
     r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF\uFE0F]"
 )
+
+WARM_EMOJIS = ["🧡", "🔥", "☀️", "✨", "🌟", "💫", "🌅", "🤝", "🟡", "🟠"]
 
 TOPIC_EMOJIS = [
     (("сайт", "лендинг", "страниц", "дизайн", "верстк"), "🌐"),
@@ -299,19 +306,24 @@ TOPIC_EMOJIS = [
     (("гайд", "пособие", "материал", "подарок"), "🎁"),
     (("телефон", "почт", "связ", "менеджер", "руководител", "позвон", "email"), "📞"),
     (("время", "срок", "быстро", "день", "недел"), "⏱"),
-    (("ошибк", "важно", "внимание", "риск"), "⚠️"),
+    (("ошибк", "важно", "внимание", "риск"), "🔥"),
     (("вопрос", "ответ", "подскаж", "уточн"), "💡"),
     (("привет", "здравств", "добр"), "👋"),
 ]
 
 ALLOWED_HTML_TAGS = re.compile(
-    r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|a)(?:\s[^>]*)?>",
+    r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a)(?:\s[^>]*)?>",
+    re.IGNORECASE
+)
+
+PLACEHOLDER_LINK_REGEX = re.compile(
+    r"\[[^\]]*(?:ссылк|ссылка|guide_link|link)[^\]]*\]",
     re.IGNORECASE
 )
 
 
 def escape_unsafe_html(text: str) -> str:
-    """Экранирует &, <, >, но оставляет разрешенные Telegram HTML-теги."""
+    """Экранирует &, <, >, оставляя разрешённые HTML-теги Telegram."""
     placeholders = {}
 
     def _repl(match):
@@ -336,32 +348,29 @@ def pick_topic_emoji(text: str, default: str = "✨") -> str:
 
 
 def markdown_to_tg_html(text: str) -> str:
-    # Код-блоки и инлайн-код
     text = re.sub(r"```(.*?)```", lambda m: f"<pre>{m.group(1).strip()}</pre>", text, flags=re.DOTALL)
     text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
-
-    # Жирный и курсив
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"__(.+?)__", r"<b>\1</b>", text, flags=re.DOTALL)
     text = re.sub(r"(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)", r"<i>\1</i>", text, flags=re.DOTALL)
-
     return text
 
 
 def beautify_ai_response(raw_text: str) -> str:
-    """Делает любой ответ ИИ визуально красивым: иконки, списки, цитаты, разделители."""
+    """Тёплое оформление любого ответа ИИ: без blockquote, с тёплыми эмодзи и разделителями."""
     if not raw_text:
         return ""
 
-    # Убираем служебные метки этапов
     text = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
+    # Убираем заглушки ссылок вида [Ссылка на гайд в Telegram]
+    text = PLACEHOLDER_LINK_REGEX.sub("", text)
+    # Если ИИ написал <blockquote> текстом — убираем теги, чтобы не было красных линий
+    text = re.sub(r"</?blockquote[^>]*>", "", text, flags=re.IGNORECASE).strip()
+
     if not text:
         return ""
 
-    # Экранируем опасный HTML, сохраняя допустимые теги
     text = escape_unsafe_html(text)
-
-    # Конвертируем Markdown в HTML
     text = markdown_to_tg_html(text)
 
     lines = text.split("\n")
@@ -374,68 +383,62 @@ def beautify_ai_response(raw_text: str) -> str:
             out_lines.append("")
             continue
 
-        # Горизонтальные разделители
         if stripped in ("---", "***", "___", "==="):
-            out_lines.append("━━━━━━━━━━━━━━━")
+            out_lines.append("🧡━━━━━━━━━━━━━━━🧡")
             continue
 
-        # Нумерованные пункты
         m_num = re.match(r"^(\d+)[\.\)]\s+(.*)$", stripped)
         if m_num:
             n = int(m_num.group(1))
             body = m_num.group(2)
             icon = num_map.get(n, "🔹")
             if not EMOJI_HAS.search(body):
-                body = f"{pick_topic_emoji(body, '▪️')} {body}"
+                body = f"{pick_topic_emoji(body, '✨')} {body}"
             out_lines.append(f"{icon} {body}")
             continue
 
-        # Маркированные списки
         m_bul = re.match(r"^[-*•▪▫]\s+(.*)$", stripped)
         if m_bul:
             body = m_bul.group(1)
             if not EMOJI_HAS.search(body):
-                body = f"▪️ {body}"
+                warm = WARM_EMOJIS[len(out_lines) % len(WARM_EMOJIS)]
+                body = f"{warm} {body}"
             out_lines.append(body)
             continue
 
-        # Заголовки (короткие строки с двоеточием или в <b>)
         if len(stripped) < 90 and (
             stripped.endswith(":")
             or re.match(r"^<b>.+</b>$", stripped)
             or stripped.isupper()
         ):
             if not EMOJI_HAS.search(stripped):
-                stripped = f"{pick_topic_emoji(stripped)} {stripped}"
-            if not re.match(r"^<b>", stripped) and not stripped.startswith("▫️") and not stripped.startswith("▪️"):
+                stripped = f"🌟 {stripped}"
+            if not re.match(r"^<b>", stripped):
                 stripped = f"<b>{stripped}</b>"
             out_lines.append(stripped)
             continue
 
-        # Обычный абзац: добавляем эмодзи, если его нет
         if not EMOJI_HAS.search(stripped):
-            stripped = f"{pick_topic_emoji(stripped)} {stripped}"
+            warm = pick_topic_emoji(stripped, WARM_EMOJIS[len(out_lines) % len(WARM_EMOJIS)])
+            stripped = f"{warm} {stripped}"
 
-        # Важные фразы выделяем цитатой
         lower_s = stripped.lower()
         if any(k in lower_s for k in ("бонус", "бесплатн", "скидк", "важно", "ошибк", "предлаг", "подар")):
-            if not stripped.startswith("<blockquote>"):
-                stripped = f"<blockquote>{stripped}</blockquote>"
+            if not stripped.startswith("<b>") and not stripped.startswith("🧡") and not stripped.startswith("🔥"):
+                stripped = f"🔥 <b>{stripped}</b>"
 
         out_lines.append(stripped)
 
     result = "\n".join(out_lines)
     result = re.sub(r"\n{3,}", "\n\n", result).strip()
 
-    # Если совсем не осталось эмодзи (редкий случай) — добавим в начало
     if not EMOJI_HAS.search(result):
-        result = f"✨ {result}"
+        result = f"🧡 {result}"
 
-    # Красивый разделитель после первого абзаца, если ответ длинный
-    if len(result) > 220 and "━━━━━━━━━━━━━━━" not in result:
+    if len(result) > 220 and "🧡━━━━━━━━━━━━━━━🧡" not in result:
         parts = result.split("\n\n", 1)
         if len(parts) == 2:
-            result = f"{parts[0]}\n━━━━━━━━━━━━━━━\n{parts[1]}"
+            result = f"{parts[0]}\n🧡━━━━━━━━━━━━━━━🧡\n{parts[1]}"
 
     return result
 
@@ -639,16 +642,26 @@ async def send_stage_notification(
 def build_start_text_for_client():
     return (
         "👋 <b>Здравствуйте! Меня зовут Макс, я ваш ИИ-ассистент.</b>\n"
-        "━━━━━━━━━━━━━━━\n"
+        "🧡━━━━━━━━━━━━━━━🧡\n"
         "✨ Помогу подобрать услугу, подскажу стоимость и сроки, отвечу на любые вопросы.\n\n"
         "🎁 <b>В подарок у нас есть бесплатные гайды на выбор:</b>\n"
         "1️⃣ 🌐 Гайд по созданию сайтов\n"
         "2️⃣ 🤖 Гайд по ИИ-ботам и автоматизации\n"
-        "3️⃣ 🚀 Гайд по продвижению и рекламе\n\n"
+        "3️⃣ 🚀 Гайд по рекламе и расчёту окупаемости\n\n"
         "🔥 <b>Специальное предложение для новых клиентов:</b>\n"
-        "<blockquote>📈 А еще помогу запустить <b>бесплатный трафик</b> на ваш сайт и подарю <b>бонус до 10 000 рублей</b> на первый рекламный кабинет! 💰</blockquote>\n\n"
+        "☀️ <i>А еще помогу запустить <b>бесплатный трафик</b> на ваш сайт и подарю <b>бонус до 10 000 рублей</b> на первый рекламный кабинет! 💰</i>\n\n"
         "👇 <b>С чего начнём?</b>\n"
-        "Напишите цифру гайда (1, 2 или 3), чтобы я сразу его прислал, или просто опишите вашу задачу текстом / голосовым сообщением."
+        "Напишите цифру гайда (1, 2 или 3) — пришлю полный текст прямо сюда, без всяких ссылок! Или просто опишите задачу текстом / голосовым. 💛"
+    )
+
+
+def build_guides_menu_text():
+    return (
+        "🎁 <b>У нас есть 3 бесплатных гайда — пришлю прямо в чат, без ссылок:</b>\n\n"
+        "1️⃣ 🌐 Гайд по созданию сайтов\n"
+        "2️⃣ 🤖 Гайд по ИИ-ботам и автоматизации\n"
+        "3️⃣ 🚀 Гайд по рекламе и расчёту окупаемости\n\n"
+        "✨ Напишите цифру <b>1</b>, <b>2</b> или <b>3</b> — и я сразу отправлю полный текст! 🧡"
     )
 
 
@@ -660,10 +673,10 @@ async def cmd_start(message: types.Message):
     if is_admin:
         await safe_reply(
             message,
-            "👋 <b>Привет, Босс!</b> Я на связи.\n\n"
+            "👋 <b>Привет, Босс!</b> Я на связи. 🧡\n\n"
             "Команды для тебя:\n"
-            "• /stats или /subs — все подписчики за 25 дней\n"
-            "• /guest текст — передать предложение последнему гостю\n\n"
+            "🌟 /stats или /subs — все подписчики за 25 дней\n"
+            "🌟 /guest текст — передать предложение последнему гостю\n\n"
             "Также можешь просто спросить: <i>«сколько подписано»</i>, <i>«как его зовут»</i>, <i>«покажи базу»</i>."
         )
         return
@@ -702,20 +715,33 @@ async def cmd_stats(message: types.Message):
         await safe_reply(message, "Команда доступна только руководителю.")
 
 
-def detect_guide_choice(text: str):
+def detect_guide_request(text: str, last_bot_answer: str = ""):
+    """
+    Возвращает:
+      - GUIDE dict, если выбрали цифру или явно попросили гайд по теме (или тема была в прошлом ответе бота)
+      - "MENU", если попросили гайд без темы
+      - None, если это не запрос гайда
+    """
     if not text:
         return None
 
     t = text.strip().lower()
     t_clean = re.sub(r"[^\w\s]", "", t).strip()
 
+    # Точный выбор цифрой
     if t_clean in GUIDES:
         return GUIDES[t_clean]
 
-    guide_intent_words = ["гайд", "пособие", "инструкц", "руководств", "материал"]
-    if not any(w in t_clean for w in guide_intent_words):
+    # Проверка на явную просьбу гайда
+    guide_intent_words = [
+        "гайд", "пособие", "инструкц", "руководств", "материал",
+        "покажи гайд", "скинь гайд", "дай гайд", "хочу гайд", "отправь гайд"
+    ]
+    has_intent = any(w in t_clean for w in guide_intent_words)
+    if not has_intent:
         return None
 
+    # Если тема указана в самом сообщении
     for key, guide in GUIDES.items():
         if key in t_clean.split():
             return guide
@@ -725,7 +751,18 @@ def detect_guide_choice(text: str):
             if kw in t_clean:
                 return guide
 
-    return None
+    # Если тема не указана, но в прошлом ответе бота была тема (например, про окупаемость)
+    if last_bot_answer:
+        last_lower = last_bot_answer.lower()
+        for key, guide in GUIDES.items():
+            for kw in guide["keywords"]:
+                if kw in ("1", "2", "3"):
+                    continue
+                if kw in last_lower:
+                    return guide
+
+    # Попросили гайд без уточнения темы — покажем меню
+    return "MENU"
 
 
 async def handle_admin_to_guest(message: types.Message, admin_text: str):
@@ -776,6 +813,7 @@ async def handle_admin_to_guest(message: types.Message, admin_text: str):
             return
 
         await safe_send(chat_id=guest_id, text=clean_answer)
+        user_last_bot_answer[guest_id] = clean_answer
 
         subscribers[guest_id]["last_seen"] = time.time()
         save_subscribers()
@@ -838,16 +876,30 @@ async def handle_message(message: types.Message):
     if user_id not in notified_new_users:
         notified_new_users.add(user_id)
 
+    # Перехват запроса гайда (цифра или явная просьба) — отправляем сам гайд текстом, без ссылок
     if not is_admin and message.text:
-        chosen_guide = detect_guide_choice(message.text)
-        if chosen_guide:
-            await safe_reply(message, chosen_guide["text"])
-            upsert_subscriber(message.from_user, message.text, "2 | Этап: Консультация / предложение (выбран гайд)")
+        guide_res = detect_guide_request(message.text, user_last_bot_answer.get(user_id, ""))
+
+        if guide_res == "MENU":
+            menu_text = build_guides_menu_text()
+            await safe_reply(message, menu_text)
+            user_last_bot_answer[user_id] = menu_text
+            return
+
+        if isinstance(guide_res, dict):
+            guide_text = guide_res["text"]
+            await safe_reply(message, guide_text)
+            user_last_bot_answer[user_id] = guide_text
+            upsert_subscriber(
+                message.from_user,
+                f"[Выбор гайда] {message.text}",
+                f"2 | Этап: Консультация / предложение (выдан гайд: {guide_res['title']})"
+            )
             await send_stage_notification(
                 user_obj=message.from_user,
                 user_msg_text=f"[Выбор бесплатного гайда] {message.text}",
-                clean_bot_answer=f"Выдан: {chosen_guide['title']}",
-                stage_info="2 | Этап: Консультация / предложение (выбран гайд)"
+                clean_bot_answer=f"Выдан гайд: {guide_res['title']} (полным текстом в Telegram)",
+                stage_info="2 | Этап: Консультация / предложение (выдан гайд)"
             )
             return
 
@@ -927,8 +979,11 @@ async def handle_message(message: types.Message):
 
         if clean_answer:
             await safe_reply(message, clean_answer)
+            user_last_bot_answer[user_id] = clean_answer
         else:
-            await safe_reply(message, "✨ Макс задумался и не смог ответить. Попробуйте еще раз.")
+            fallback = "🧡 Макс задумался и не смог ответить. Попробуйте еще раз."
+            await safe_reply(message, fallback)
+            user_last_bot_answer[user_id] = fallback
 
         if not is_admin:
             final_stage = classify_stage(is_first_contact, client_msg_for_admin, stage_from_ai)
