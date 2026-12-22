@@ -296,7 +296,7 @@ EMOJI_HAS = re.compile(
     r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF\uFE0F]"
 )
 
-WARM_EMOJIS = ["🧡", "🔥", "☀️", "✨", "🌟", "💫", "🌅", "🤝", "🟡", "🟠"]
+WARM_EMOJIS = ["🧡", "🔥", "☀️", "✨", "🌟", "💫", "🌅", "🤝", "💛", "🟠"]
 
 TOPIC_EMOJIS = [
     (("сайт", "лендинг", "страниц", "дизайн", "верстк"), "🌐"),
@@ -323,7 +323,6 @@ PLACEHOLDER_LINK_REGEX = re.compile(
 
 
 def escape_unsafe_html(text: str) -> str:
-    """Экранирует &, <, >, оставляя разрешённые HTML-теги Telegram."""
     placeholders = {}
 
     def _repl(match):
@@ -357,15 +356,15 @@ def markdown_to_tg_html(text: str) -> str:
 
 
 def beautify_ai_response(raw_text: str) -> str:
-    """Тёплое оформление любого ответа ИИ: без blockquote, с тёплыми эмодзи и разделителями."""
     if not raw_text:
         return ""
 
     text = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
-    # Убираем заглушки ссылок вида [Ссылка на гайд в Telegram]
     text = PLACEHOLDER_LINK_REGEX.sub("", text)
-    # Если ИИ написал <blockquote> текстом — убираем теги, чтобы не было красных линий
-    text = re.sub(r"</?blockquote[^>]*>", "", text, flags=re.IGNORECASE).strip()
+
+    # Убираем любые blockquote / цитаты, чтобы не было красных линий слева
+    text = re.sub(r"</?blockquote[^>]*>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?m)^\s*>\s?", "", text)
 
     if not text:
         return ""
@@ -715,10 +714,23 @@ async def cmd_stats(message: types.Message):
         await safe_reply(message, "Команда доступна только руководителю.")
 
 
+def find_guide_in_text(text: str):
+    if not text:
+        return None
+    t = text.lower()
+    for key, guide in GUIDES.items():
+        for kw in guide["keywords"]:
+            if kw in ("1", "2", "3"):
+                continue
+            if kw in t:
+                return guide
+    return None
+
+
 def detect_guide_request(text: str, last_bot_answer: str = ""):
     """
     Возвращает:
-      - GUIDE dict, если выбрали цифру или явно попросили гайд по теме (или тема была в прошлом ответе бота)
+      - GUIDE dict, если выбрали цифру, явно попросили гайд или ответили «покажи/давай/скинь» после упоминания гайда
       - "MENU", если попросили гайд без темы
       - None, если это не запрос гайда
     """
@@ -728,11 +740,24 @@ def detect_guide_request(text: str, last_bot_answer: str = ""):
     t = text.strip().lower()
     t_clean = re.sub(r"[^\w\s]", "", t).strip()
 
-    # Точный выбор цифрой
+    # 1. Точный выбор цифрой
     if t_clean in GUIDES:
         return GUIDES[t_clean]
 
-    # Проверка на явную просьбу гайда
+    # 2. Короткие подтверждения, если в прошлом сообщении бота был гайд
+    short_confirmations = [
+        "покажи", "давай", "скинь", "отправь", "хочу", "можно", "да", "ок",
+        "го", "покажи пожалуйста", "давай покажи", "скинь пожалуйста"
+    ]
+    if any(sc in t_clean for sc in short_confirmations) and last_bot_answer:
+        if "гайд" in last_bot_answer.lower() or "окупаемост" in last_bot_answer.lower() or "пособие" in last_bot_answer.lower():
+            guide = find_guide_in_text(last_bot_answer)
+            if guide:
+                return guide
+            if "гайд" in last_bot_answer.lower():
+                return "MENU"
+
+    # 3. Явная просьба про гайд
     guide_intent_words = [
         "гайд", "пособие", "инструкц", "руководств", "материал",
         "покажи гайд", "скинь гайд", "дай гайд", "хочу гайд", "отправь гайд"
@@ -751,18 +776,27 @@ def detect_guide_request(text: str, last_bot_answer: str = ""):
             if kw in t_clean:
                 return guide
 
-    # Если тема не указана, но в прошлом ответе бота была тема (например, про окупаемость)
+    # Если тема не указана, но в прошлом ответе бота была тема
     if last_bot_answer:
-        last_lower = last_bot_answer.lower()
-        for key, guide in GUIDES.items():
-            for kw in guide["keywords"]:
-                if kw in ("1", "2", "3"):
-                    continue
-                if kw in last_lower:
-                    return guide
+        guide = find_guide_in_text(last_bot_answer)
+        if guide:
+            return guide
 
-    # Попросили гайд без уточнения темы — покажем меню
     return "MENU"
+
+
+def replace_broken_link_with_guide(clean_answer: str, last_bot_answer: str = ""):
+    """Если Dify написал 'держите ссылку на гайд', заменяем на реальный текст гайда."""
+    lower = clean_answer.lower()
+    if "ссылк" in lower and ("гайд" in lower or "материал" in lower):
+        guide = find_guide_in_text(clean_answer) or find_guide_in_text(last_bot_answer)
+        if guide:
+            cleaned = re.sub(r"[^\n]*ссылк[^\n]*", "", clean_answer, flags=re.IGNORECASE).strip()
+            cleaned = re.sub(r"^\s*[:\-\.]+\s*$", "", cleaned, flags=re.MULTILINE).strip()
+            if cleaned:
+                return f"{guide['text']}\n\n🧡━━━━━━━━━━━━━━━🧡\n{cleaned}"
+            return guide["text"]
+    return clean_answer
 
 
 async def handle_admin_to_guest(message: types.Message, admin_text: str):
@@ -807,6 +841,7 @@ async def handle_admin_to_guest(message: types.Message, admin_text: str):
             user_conversations[guest_id] = new_conv_id
 
         clean_answer = beautify_ai_response(raw_answer)
+        clean_answer = replace_broken_link_with_guide(clean_answer, user_last_bot_answer.get(guest_id, ""))
 
         if not clean_answer:
             await safe_reply(message, "⚠️ Dify не вернул текст для гостя. Попробуй ещё раз.")
@@ -876,8 +911,8 @@ async def handle_message(message: types.Message):
     if user_id not in notified_new_users:
         notified_new_users.add(user_id)
 
-    # Перехват запроса гайда (цифра или явная просьба) — отправляем сам гайд текстом, без ссылок
-    if not is_admin and message.text:
+    # Перехват запроса гайда (цифра, «покажи», «давай», явная просьба)
+    if message.text:
         guide_res = detect_guide_request(message.text, user_last_bot_answer.get(user_id, ""))
 
         if guide_res == "MENU":
@@ -976,6 +1011,7 @@ async def handle_message(message: types.Message):
         stage_from_ai = stage_match.group(1).strip() if stage_match else ""
 
         clean_answer = beautify_ai_response(raw_answer)
+        clean_answer = replace_broken_link_with_guide(clean_answer, user_last_bot_answer.get(user_id, ""))
 
         if clean_answer:
             await safe_reply(message, clean_answer)
