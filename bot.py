@@ -362,7 +362,6 @@ def beautify_ai_response(raw_text: str) -> str:
     text = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
     text = PLACEHOLDER_LINK_REGEX.sub("", text)
 
-    # Убираем любые blockquote / цитаты, чтобы не было красных линий слева
     text = re.sub(r"</?blockquote[^>]*>", "", text, flags=re.IGNORECASE)
     text = re.sub(r"(?m)^\s*>\s?", "", text)
 
@@ -727,66 +726,87 @@ def find_guide_in_text(text: str):
     return None
 
 
+def is_guide_refusal(text: str) -> bool:
+    t = text.lower()
+    refusal_triggers = [
+        "не просил", "не просила", "не надо", "не нужен", "не нужна", "не нужно",
+        "не хочу", "зачем ты", "зачем мне", "зачем вы", "почему ты", "почему вы",
+        "хватит", "отстань", "отмени", "без гайда", "не отправляй", "не присылай",
+        "не скидывай", "не давай"
+    ]
+    return any(tr in t for tr in refusal_triggers)
+
+
 def detect_guide_request(text: str, last_bot_answer: str = ""):
     """
     Возвращает:
-      - GUIDE dict, если выбрали цифру, явно попросили гайд или ответили «покажи/давай/скинь» после упоминания гайда
-      - "MENU", если попросили гайд без темы
-      - None, если это не запрос гайда
+      - GUIDE dict — если пользователь явно выбрал гайд;
+      - "MENU" — если попросил гайд, но не уточнил тему;
+      - None — если это не запрос гайда (в т.ч. отказ/жалоба).
     """
     if not text:
         return None
 
+    # Если человек отказывается/возмущается — НЕ шлём гайд, пусть ответит Dify
+    if is_guide_refusal(text):
+        return None
+
     t = text.strip().lower()
     t_clean = re.sub(r"[^\w\s]", "", t).strip()
+    words = t_clean.split()
 
-    # 1. Точный выбор цифрой
+    # 1. Точный выбор цифрой (сообщение состоит только из 1/2/3)
     if t_clean in GUIDES:
         return GUIDES[t_clean]
 
-    # 2. Короткие подтверждения, если в прошлом сообщении бота был гайд
-    short_confirmations = [
+    # 2. Точные короткие подтверждения (только если это короткая фраза и бот до этого предложил гайд)
+    short_confirmations = {
         "покажи", "давай", "скинь", "отправь", "хочу", "можно", "да", "ок",
-        "го", "покажи пожалуйста", "давай покажи", "скинь пожалуйста"
-    ]
-    if any(sc in t_clean for sc in short_confirmations) and last_bot_answer:
-        if "гайд" in last_bot_answer.lower() or "окупаемост" in last_bot_answer.lower() or "пособие" in last_bot_answer.lower():
+        "покажи пожалуйста", "давай покажи", "скинь пожалуйста", "давай скинь",
+        "покажи гайд", "скинь гайд", "дай гайд"
+    }
+    if t_clean in short_confirmations and last_bot_answer:
+        last_lower = last_bot_answer.lower()
+        if "гайд" in last_lower or "окупаемост" in last_lower or "пособие" in last_lower:
             guide = find_guide_in_text(last_bot_answer)
             if guide:
                 return guide
-            if "гайд" in last_bot_answer.lower():
-                return "MENU"
+            return "MENU"
 
-    # 3. Явная просьба про гайд
-    guide_intent_words = [
-        "гайд", "пособие", "инструкц", "руководств", "материал",
-        "покажи гайд", "скинь гайд", "дай гайд", "хочу гайд", "отправь гайд"
-    ]
-    has_intent = any(w in t_clean for w in guide_intent_words)
-    if not has_intent:
-        return None
+    # 3. Явная просьба гайда (должны быть и глагол-просьба, и слово гайд/пособие/материал)
+    guide_words = ("гайд", "пособие", "инструкц", "руководств", "материал")
+    request_words = ("скинь", "дай", "покажи", "пришли", "отправь", "хочу", "можно", "давай", "получить")
 
-    # Если тема указана в самом сообщении
-    for key, guide in GUIDES.items():
-        if key in t_clean.split():
-            return guide
-        for kw in guide["keywords"]:
-            if kw in ("1", "2", "3"):
-                continue
-            if kw in t_clean:
+    has_guide_word = any(gw in t_clean for gw in guide_words)
+    has_request_word = any(rw in words or rw in t_clean for rw in request_words)
+
+    # Разрешаем короткие явные команды типа "гайд 1", "гайд по сайтам"
+    if has_guide_word and (has_request_word or len(words) <= 4):
+        # Проверяем цифру в словах
+        for key in GUIDES:
+            if key in words:
+                return GUIDES[key]
+
+        # Проверяем тему в тексте
+        for key, guide in GUIDES.items():
+            for kw in guide["keywords"]:
+                if kw in ("1", "2", "3"):
+                    continue
+                if kw in t_clean:
+                    return guide
+
+        # Если тема не указана, но в прошлом ответе бота была тема
+        if last_bot_answer:
+            guide = find_guide_in_text(last_bot_answer)
+            if guide:
                 return guide
 
-    # Если тема не указана, но в прошлом ответе бота была тема
-    if last_bot_answer:
-        guide = find_guide_in_text(last_bot_answer)
-        if guide:
-            return guide
+        return "MENU"
 
-    return "MENU"
+    return None
 
 
 def replace_broken_link_with_guide(clean_answer: str, last_bot_answer: str = ""):
-    """Если Dify написал 'держите ссылку на гайд', заменяем на реальный текст гайда."""
     lower = clean_answer.lower()
     if "ссылк" in lower and ("гайд" in lower or "материал" in lower):
         guide = find_guide_in_text(clean_answer) or find_guide_in_text(last_bot_answer)
@@ -911,7 +931,7 @@ async def handle_message(message: types.Message):
     if user_id not in notified_new_users:
         notified_new_users.add(user_id)
 
-    # Перехват запроса гайда (цифра, «покажи», «давай», явная просьба)
+    # Перехват запроса гайда (цифра, точное «покажи», явная просьба; отказы игнорируются)
     if message.text:
         guide_res = detect_guide_request(message.text, user_last_bot_answer.get(user_id, ""))
 
