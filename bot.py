@@ -157,7 +157,6 @@ def save_subscribers():
 
 
 def extract_name_and_contact(text: str):
-    """Пытается выделить телефон/email и имя из сообщения клиента."""
     if not text:
         return "", ""
 
@@ -196,7 +195,6 @@ def extract_name_and_contact(text: str):
 
 
 def upsert_subscriber(user_obj: types.User, text: str = "", stage_info: str = ""):
-    """Обновляет запись подписчика в базе за 25 дней."""
     uid = str(user_obj.id)
     now = time.time()
 
@@ -287,18 +285,194 @@ def is_admin_stats_query(text: str) -> bool:
     return any(tr in t for tr in triggers)
 
 
+# === АВТО-УКРАШЕНИЕ ЛЮБОГО ОТВЕТА ИИ ===
+
+EMOJI_HAS = re.compile(
+    r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF\uFE0F]"
+)
+
+TOPIC_EMOJIS = [
+    (("сайт", "лендинг", "страниц", "дизайн", "верстк"), "🌐"),
+    (("бот", "ии", "нейросет", "автоматизац", "ассистент"), "🤖"),
+    (("реклам", "трафик", "продвижен", "маркетинг", "окупаем", "лид"), "📈"),
+    (("бонус", "скидк", "цена", "стоимост", "бюджет", "руб", "тариф"), "💰"),
+    (("гайд", "пособие", "материал", "подарок"), "🎁"),
+    (("телефон", "почт", "связ", "менеджер", "руководител", "позвон", "email"), "📞"),
+    (("время", "срок", "быстро", "день", "недел"), "⏱"),
+    (("ошибк", "важно", "внимание", "риск"), "⚠️"),
+    (("вопрос", "ответ", "подскаж", "уточн"), "💡"),
+    (("привет", "здравств", "добр"), "👋"),
+]
+
+ALLOWED_HTML_TAGS = re.compile(
+    r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|a)(?:\s[^>]*)?>",
+    re.IGNORECASE
+)
+
+
+def escape_unsafe_html(text: str) -> str:
+    """Экранирует &, <, >, но оставляет разрешенные Telegram HTML-теги."""
+    placeholders = {}
+
+    def _repl(match):
+        key = f"@@TAG{len(placeholders)}@@"
+        placeholders[key] = match.group(0)
+        return key
+
+    temp = ALLOWED_HTML_TAGS.sub(_repl, text)
+    temp = temp.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    for key, val in placeholders.items():
+        temp = temp.replace(key, val)
+    return temp
+
+
+def pick_topic_emoji(text: str, default: str = "✨") -> str:
+    lower = text.lower()
+    for keys, emoji in TOPIC_EMOJIS:
+        if any(k in lower for k in keys):
+            return emoji
+    return default
+
+
+def markdown_to_tg_html(text: str) -> str:
+    # Код-блоки и инлайн-код
+    text = re.sub(r"```(.*?)```", lambda m: f"<pre>{m.group(1).strip()}</pre>", text, flags=re.DOTALL)
+    text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
+
+    # Жирный и курсив
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
+    text = re.sub(r"__(.+?)__", r"<b>\1</b>", text, flags=re.DOTALL)
+    text = re.sub(r"(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)", r"<i>\1</i>", text, flags=re.DOTALL)
+
+    return text
+
+
+def beautify_ai_response(raw_text: str) -> str:
+    """Делает любой ответ ИИ визуально красивым: иконки, списки, цитаты, разделители."""
+    if not raw_text:
+        return ""
+
+    # Убираем служебные метки этапов
+    text = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
+    if not text:
+        return ""
+
+    # Экранируем опасный HTML, сохраняя допустимые теги
+    text = escape_unsafe_html(text)
+
+    # Конвертируем Markdown в HTML
+    text = markdown_to_tg_html(text)
+
+    lines = text.split("\n")
+    out_lines = []
+    num_map = {1: "1️⃣", 2: "2️⃣", 3: "3️⃣", 4: "4️⃣", 5: "5️⃣", 6: "6️⃣", 7: "7️⃣", 8: "8️⃣", 9: "9️⃣"}
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            out_lines.append("")
+            continue
+
+        # Горизонтальные разделители
+        if stripped in ("---", "***", "___", "==="):
+            out_lines.append("━━━━━━━━━━━━━━━")
+            continue
+
+        # Нумерованные пункты
+        m_num = re.match(r"^(\d+)[\.\)]\s+(.*)$", stripped)
+        if m_num:
+            n = int(m_num.group(1))
+            body = m_num.group(2)
+            icon = num_map.get(n, "🔹")
+            if not EMOJI_HAS.search(body):
+                body = f"{pick_topic_emoji(body, '▪️')} {body}"
+            out_lines.append(f"{icon} {body}")
+            continue
+
+        # Маркированные списки
+        m_bul = re.match(r"^[-*•▪▫]\s+(.*)$", stripped)
+        if m_bul:
+            body = m_bul.group(1)
+            if not EMOJI_HAS.search(body):
+                body = f"▪️ {body}"
+            out_lines.append(body)
+            continue
+
+        # Заголовки (короткие строки с двоеточием или в <b>)
+        if len(stripped) < 90 and (
+            stripped.endswith(":")
+            or re.match(r"^<b>.+</b>$", stripped)
+            or stripped.isupper()
+        ):
+            if not EMOJI_HAS.search(stripped):
+                stripped = f"{pick_topic_emoji(stripped)} {stripped}"
+            if not re.match(r"^<b>", stripped) and not stripped.startswith("▫️") and not stripped.startswith("▪️"):
+                stripped = f"<b>{stripped}</b>"
+            out_lines.append(stripped)
+            continue
+
+        # Обычный абзац: добавляем эмодзи, если его нет
+        if not EMOJI_HAS.search(stripped):
+            stripped = f"{pick_topic_emoji(stripped)} {stripped}"
+
+        # Важные фразы выделяем цитатой
+        lower_s = stripped.lower()
+        if any(k in lower_s for k in ("бонус", "бесплатн", "скидк", "важно", "ошибк", "предлаг", "подар")):
+            if not stripped.startswith("<blockquote>"):
+                stripped = f"<blockquote>{stripped}</blockquote>"
+
+        out_lines.append(stripped)
+
+    result = "\n".join(out_lines)
+    result = re.sub(r"\n{3,}", "\n\n", result).strip()
+
+    # Если совсем не осталось эмодзи (редкий случай) — добавим в начало
+    if not EMOJI_HAS.search(result):
+        result = f"✨ {result}"
+
+    # Красивый разделитель после первого абзаца, если ответ длинный
+    if len(result) > 220 and "━━━━━━━━━━━━━━━" not in result:
+        parts = result.split("\n\n", 1)
+        if len(parts) == 2:
+            result = f"{parts[0]}\n━━━━━━━━━━━━━━━\n{parts[1]}"
+
+    return result
+
+
+def split_long_text(text: str, limit: int = 3800):
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    while len(text) > limit:
+        cut = text.rfind("\n\n", 0, limit)
+        if cut == -1:
+            cut = text.rfind("\n", 0, limit)
+        if cut == -1:
+            cut = limit
+        chunks.append(text[:cut].strip())
+        text = text[cut:].strip()
+    if text:
+        chunks.append(text)
+    return chunks
+
+
 async def safe_reply(message: types.Message, text: str):
-    try:
-        await message.reply(text, parse_mode=ParseMode.HTML)
-    except Exception:
-        await message.reply(text, parse_mode=None)
+    for chunk in split_long_text(text):
+        try:
+            await message.reply(chunk, parse_mode=ParseMode.HTML)
+        except Exception:
+            plain = re.sub(r"<[^>]+>", "", chunk)
+            await message.reply(plain, parse_mode=None)
 
 
 async def safe_send(chat_id, text: str):
-    try:
-        await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML)
-    except Exception:
-        await bot.send_message(chat_id=chat_id, text=text, parse_mode=None)
+    for chunk in split_long_text(text):
+        try:
+            await bot.send_message(chat_id=chat_id, text=chunk, parse_mode=ParseMode.HTML)
+        except Exception:
+            plain = re.sub(r"<[^>]+>", "", chunk)
+            await bot.send_message(chat_id=chat_id, text=plain, parse_mode=None)
 
 
 async def stream_dify_response(payload, headers):
@@ -595,7 +769,7 @@ async def handle_admin_to_guest(message: types.Message, admin_text: str):
         if new_conv_id:
             user_conversations[guest_id] = new_conv_id
 
-        clean_answer = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_answer, flags=re.DOTALL | re.IGNORECASE).strip()
+        clean_answer = beautify_ai_response(raw_answer)
 
         if not clean_answer:
             await safe_reply(message, "⚠️ Dify не вернул текст для гостя. Попробуй ещё раз.")
@@ -749,12 +923,12 @@ async def handle_message(message: types.Message):
         stage_match = re.search(r"\[\[STAGE:(.*?)\]\]", raw_answer, flags=re.DOTALL | re.IGNORECASE)
         stage_from_ai = stage_match.group(1).strip() if stage_match else ""
 
-        clean_answer = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_answer, flags=re.DOTALL | re.IGNORECASE).strip()
+        clean_answer = beautify_ai_response(raw_answer)
 
         if clean_answer:
             await safe_reply(message, clean_answer)
         else:
-            await safe_reply(message, "Макс задумался и не смог ответить. Попробуйте еще раз.")
+            await safe_reply(message, "✨ Макс задумался и не смог ответить. Попробуйте еще раз.")
 
         if not is_admin:
             final_stage = classify_stage(is_first_contact, client_msg_for_admin, stage_from_ai)
@@ -766,7 +940,7 @@ async def handle_message(message: types.Message):
             )
 
     except Exception as e:
-        await safe_reply(message, f"Ошибочка: {e}")
+        await safe_reply(message, f"⚠️ Ошибочка: {e}")
 
 
 async def web_server():
