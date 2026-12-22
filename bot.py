@@ -3,9 +3,9 @@ import io
 import re
 import time
 import html
+import json
 import asyncio
 import aiohttp
-import json
 import subprocess
 import tempfile
 import imageio_ffmpeg
@@ -15,233 +15,34 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart
 from aiohttp import web
 
+# Берем ключи из настроек Render (Environment Variables)
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DIFY_API_KEY = os.getenv("DIFY_API_KEY")
-BRIDGE_WEBHOOK_SECRET = os.getenv("BRIDGE_WEBHOOK_SECRET")
 
+# ID администратора (из Render или запасной вариант)
 ADMIN_ID_RAW = os.getenv("ADMIN_ID", "1162107284")
 ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW and str(ADMIN_ID_RAW).isdigit() else 1162107284
 
-DATA_FILE = os.getenv("DATA_FILE", "bot_data.json")
-
+# 1. Создаем бота и диспетчер
 bot = Bot(token=TELEGRAM_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
+# Память для диалогов
 user_conversations = {}
-active_guests = {}
-last_guest_id = None
+
+# Файл для сохранения базы подписчиков
+SUBSCRIBERS_FILE = "subscribers.json"
+SUBSCRIBERS_DAYS = 25
+SUBSCRIBERS_TTL = SUBSCRIBERS_DAYS * 24 * 60 * 60  # 25 дней в секундах
+
+# База подписчиков: user_id (str) -> dict
+subscribers = {}
+
+# Кого уже уведомляли
 started_notified = set()
 notified_new_users = set()
 
-state = {
-    "tg_users": {},
-    "site_visitors": {},
-}
-
-
-def load_state():
-    if not os.path.exists(DATA_FILE):
-        return
-    try:
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            state["tg_users"] = loaded.get("tg_users", {})
-            state["site_visitors"] = loaded.get("site_visitors", {})
-    except Exception as e:
-        print("Ошибка чтения state:", e)
-
-
-def save_state():
-    try:
-        folder = os.path.dirname(DATA_FILE)
-        if folder and not os.path.exists(folder):
-            os.makedirs(folder, exist_ok=True)
-        tmp = DATA_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, DATA_FILE)
-    except Exception as e:
-        print("Ошибка сохранения state:", e)
-
-
-def track_tg_user(user: types.User, stage: str = None, conversation_id: str = None):
-    if not user or getattr(user, "is_bot", False):
-        return
-    uid = str(user.id)
-    now = time.time()
-    rec = state["tg_users"].get(uid, {})
-    rec.update({
-        "name": user.full_name or "",
-        "username": user.username or "",
-        "last_seen": now,
-        "blocked": False,
-    })
-    rec.setdefault("first_seen", now)
-    if stage:
-        rec["stage"] = stage
-    if conversation_id:
-        rec["conversation_id"] = conversation_id
-    state["tg_users"][uid] = rec
-    save_state()
-
-
-def track_site_visitor(visitor_id: str, visitor_name: str, query: str = "", conv_id: str = ""):
-    if not visitor_id or visitor_id == "не указан":
-        return
-    now = time.time()
-    rec = state["site_visitors"].get(visitor_id, {})
-    rec.update({
-        "name": visitor_name or "Посетитель сайта",
-        "last_seen": now,
-        "last_query": (query or rec.get("last_query", ""))[:300],
-    })
-    if conv_id:
-        rec["conversation_id"] = conv_id
-    rec.setdefault("first_seen", now)
-    state["site_visitors"][visitor_id] = rec
-    save_state()
-
-
-def build_stats_text():
-    now = time.time()
-    users = state["tg_users"]
-    sites = state["site_visitors"]
-
-    total = len(users)
-    active_24 = sum(1 for u in users.values() if now - u.get("last_seen", 0) <= 86400)
-    active_7d = sum(1 for u in users.values() if now - u.get("last_seen", 0) <= 7 * 86400)
-    new_24 = sum(1 for u in users.values() if now - u.get("first_seen", 0) <= 86400)
-    blocked = sum(1 for u in users.values() if u.get("blocked"))
-
-    stages = {"1": 0, "2": 0, "3": 0, "other": 0}
-    for u in users.values():
-        st = str(u.get("stage", ""))[:1]
-        if st in stages:
-            stages[st] += 1
-        else:
-            stages["other"] += 1
-
-    site_total = len(sites)
-    site_24 = sum(1 for v in sites.values() if now - v.get("last_seen", 0) <= 86400)
-
-    return (
-        "📊 <b>СТАТИСТИКА DIRECT.PRO</b>\n"
-        "━━━━━━━━━━━━━━━\n"
-        f"👥 <b>Всего в TG-боте:</b> {total}\n"
-        f"🟢 <b>Активны за 24ч:</b> {active_24}\n"
-        f"📅 <b>Активны за 7 дней:</b> {active_7d}\n"
-        f"🆕 <b>Новых за 24ч:</b> {new_24}\n"
-        f"🚫 <b>Заблокировали бота:</b> {blocked}\n\n"
-        f"🏷 <b>По этапам (TG):</b>\n"
-        f"• Этап 1 (начало): {stages['1']}\n"
-        f"• Этап 2 (консультация): {stages['2']}\n"
-        f"• Этап 3 (заявка/контакт): {stages['3']}\n"
-        f"• Без этапа: {stages['other']}\n\n"
-        f"🌐 <b>С сайта:</b> всего {site_total}, за 24ч: {site_24}\n\n"
-        f"🕒 Обновлено: {time.strftime('%d.%m.%Y %H:%M')}"
-    )
-
-
-def build_active_text(hours: int = 24):
-    now = time.time()
-    rows = []
-    for uid, u in state["tg_users"].items():
-        if now - u.get("last_seen", 0) <= hours * 3600:
-            uname = f"@{u['username']}" if u.get("username") else "без @"
-            rows.append((u.get("last_seen", 0), uid, u.get("name", ""), uname, u.get("stage", "")))
-    rows.sort(reverse=True)
-    if not rows:
-        return f"За последние {hours}ч активных нет."
-    lines = [f"🟢 <b>НА СВЯЗИ ЗА {hours}Ч ({len(rows)}):</b>\n"]
-    for _, uid, name, uname, stage in rows[:50]:
-        lines.append(
-            f"• <b>{html.escape(name)}</b> ({html.escape(uname)}) "
-            f"ID: <code>{uid}</code> — {html.escape(str(stage or '—'))}"
-        )
-    if len(rows) > 50:
-        lines.append(f"\n…и ещё {len(rows) - 50}")
-    return "\n".join(lines)
-
-
-async def broadcast_to_tg(text: str, only_active_hours: int = 0):
-    users = state["tg_users"]
-    now = time.time()
-    sent = failed = blocked = 0
-    for uid, u in list(users.items()):
-        if str(uid) == str(ADMIN_ID):
-            continue
-        if only_active_hours and now - u.get("last_seen", 0) > only_active_hours * 3600:
-            continue
-        if u.get("blocked"):
-            continue
-        try:
-            await bot.send_message(chat_id=int(uid), text=text, parse_mode=ParseMode.HTML)
-            sent += 1
-            await asyncio.sleep(0.08)
-        except Exception:
-            try:
-                await bot.send_message(chat_id=int(uid), text=text)
-                sent += 1
-                await asyncio.sleep(0.08)
-            except Exception as e2:
-                err2 = str(e2).lower()
-                if "blocked" in err2 or "forbidden" in err2 or "chat not found" in err2:
-                    blocked += 1
-                    u["blocked"] = True
-                else:
-                    failed += 1
-    save_state()
-    return sent, failed, blocked
-
-
-def md_to_html(text: str) -> str:
-    if not text:
-        return text
-    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text, flags=re.DOTALL)
-
-
-def detect_admin_natural(text: str):
-    t = (text or "").lower().replace("ё", "е")
-    t = re.sub(r"[^\w\s:—\-]", " ", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    if not t:
-        return None, ""
-
-    promo_triggers = ("рассылк", "разошли", "отправь всем", "сообщение всем", "сделай промо", "запусти промо")
-    if any(w in t for w in promo_triggers):
-        m = re.search(r"[:—\-]\s*(.+)", text, flags=re.DOTALL)
-        payload = m.group(1).strip() if m else ""
-        if not payload:
-            cleaned = re.sub(
-                r"(сделай|запусти|отправь|разошли|рассылк\w*|всем|активным|теплым|промо|сообщение)",
-                " ", text, flags=re.IGNORECASE
-            )
-            cleaned = re.sub(r"\s+", " ", cleaned).strip(" :—-")
-            if len(cleaned) >= 3:
-                payload = cleaned
-        only_active = any(w in t for w in ("активн", "тепл", "на связи", "онлайн"))
-        return ("promo_active" if only_active else "promo"), payload
-
-    stats_triggers = (
-        "статистик", "стата", "отчет", "показател",
-        "сколько всего", "сколько людей в боте", "сколько человек в боте",
-        "сколько пользователей", "сколько в боте", "по этапам",
-    )
-    if any(w in t for w in stats_triggers):
-        return "stats", ""
-
-    has_people = any(w in t for w in ("люд", "человек", "пользовател", "клиент", "гост", "онлайн"))
-    has_online = any(w in t for w in ("на связи", "онлайн", "активн", "сейчас", "ща", "счас"))
-    has_qty = any(w in t for w in ("сколько", "кто", "список", "покажи"))
-    if (has_online and (has_qty or has_people)) or ("кто на связи" in t):
-        return "active", ""
-
-    if "сколько" in t and any(w in t for w in ("люд", "человек", "пользовател", "клиент", "гост")):
-        return "active", ""
-
-    return None, ""
-
-
+# Ключевые слова для этапа 3
 HANDOFF_KEYWORDS = [
     "руководител", "менеджер", "позвони", "перезвон", "связь", "связаться",
     "заказ", "оформить", "купить", "цена", "стоимость", "сколько стоит",
@@ -250,10 +51,11 @@ HANDOFF_KEYWORDS = [
 PHONE_REGEX = re.compile(r"(\+?\d[\d\s\-\(\)]{7,}\d)")
 EMAIL_REGEX = re.compile(r"[\w\.-]+@[\w\.-]+\.\w+")
 
+# Бесплатные гайды
 GUIDES = {
     "1": {
         "title": "Гайд по созданию сайтов",
-        "keywords": ["1", "сайт", "лендинг", "интернет-магазин", "магазин", "веб"],
+        "keywords": ["1", "сайт", "лендинг", "интернет-магазин", "магазин"],
         "text": (
             "🌐 <b>ГАЙД: С чего начать создание сайта</b>\n"
             "━━━━━━━━━━━━━━━\n"
@@ -283,7 +85,7 @@ GUIDES = {
     },
     "2": {
         "title": "Гайд по ИИ-ботам и автоматизации",
-        "keywords": ["2", "бот", "ии", "нейросет", "автоматизац", "чатбот", "ассистент"],
+        "keywords": ["2", "бот", "ии", "нейросет", "автоматизац"],
         "text": (
             "🤖 <b>ГАЙД: ИИ-боты и автоматизация в бизнесе</b>\n"
             "━━━━━━━━━━━━━━━\n"
@@ -303,7 +105,7 @@ GUIDES = {
     },
     "3": {
         "title": "Гайд по продвижению и рекламе",
-        "keywords": ["3", "реклам", "продвижен", "трафик", "маркетинг", "окупаем", "бюджет", "директ", "калькулятор"],
+        "keywords": ["3", "реклам", "продвижен", "трафик", "маркетинг"],
         "text": (
             "🚀 <b>ГАЙД: Как получать заявки с рекламы без слива бюджета</b>\n"
             "━━━━━━━━━━━━━━━\n"
@@ -335,8 +137,157 @@ ADMIN_TO_GUEST_TARGETS = [
 ]
 
 
+def load_subscribers():
+    global subscribers
+    try:
+        if os.path.exists(SUBSCRIBERS_FILE):
+            with open(SUBSCRIBERS_FILE, "r", encoding="utf-8") as f:
+                subscribers = json.load(f)
+    except Exception as e:
+        print("Ошибка загрузки subscribers.json:", e)
+        subscribers = {}
+
+
+def save_subscribers():
+    try:
+        with open(SUBSCRIBERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(subscribers, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print("Ошибка сохранения subscribers.json:", e)
+
+
+def extract_name_and_contact(text: str):
+    """Пытается выделить телефон/email и имя из сообщения клиента."""
+    if not text:
+        return "", ""
+
+    contact = ""
+    name = ""
+
+    phone_match = PHONE_REGEX.search(text)
+    email_match = EMAIL_REGEX.search(text)
+
+    if phone_match:
+        contact = phone_match.group(1).strip()
+    elif email_match:
+        contact = email_match.group(1).strip()
+
+    rest = text
+    if phone_match:
+        rest = rest.replace(phone_match.group(0), " ")
+    if email_match:
+        rest = rest.replace(email_match.group(0), " ")
+
+    rest = re.sub(r"[^\w\s\-]", " ", rest, flags=re.UNICODE)
+    words = [w.strip() for w in rest.split() if w.strip()]
+
+    stop_words = {
+        "да", "нет", "хорошо", "вот", "мой", "номер", "телефон", "зовут",
+        "меня", "это", "пожалуйста", "спасибо", "хочу", "сайт", "нужен", "нужно"
+    }
+
+    for w in words:
+        if w.lower() not in stop_words and len(w) >= 2:
+            if w[0].isupper() or w.isalpha():
+                name = w.capitalize()
+                break
+
+    return name, contact
+
+
+def upsert_subscriber(user_obj: types.User, text: str = "", stage_info: str = ""):
+    """Обновляет запись подписчика в базе за 25 дней."""
+    uid = str(user_obj.id)
+    now = time.time()
+
+    record = subscribers.get(uid, {
+        "id": uid,
+        "first_seen": now,
+        "full_name": user_obj.full_name,
+        "username": user_obj.username or "",
+        "lead_name": "",
+        "contact": "",
+        "stage": "",
+        "last_msg": ""
+    })
+
+    record["full_name"] = user_obj.full_name
+    record["username"] = user_obj.username or ""
+    record["last_seen"] = now
+
+    if text:
+        record["last_msg"] = text[:500]
+        name, contact = extract_name_and_contact(text)
+        if name:
+            record["lead_name"] = name
+        if contact:
+            record["contact"] = contact
+
+    if stage_info:
+        record["stage"] = stage_info
+
+    subscribers[uid] = record
+    save_subscribers()
+    return record
+
+
+def get_active_subscribers(days: int = SUBSCRIBERS_DAYS):
+    now = time.time()
+    ttl = days * 24 * 60 * 60
+    result = []
+    for uid, rec in subscribers.items():
+        if now - rec.get("last_seen", 0) <= ttl:
+            result.append(rec)
+    result.sort(key=lambda x: x.get("last_seen", 0), reverse=True)
+    return result
+
+
+def format_subscribers_report(days: int = SUBSCRIBERS_DAYS):
+    active = get_active_subscribers(days)
+    if not active:
+        return f"📭 За последние {days} дней подписчиков пока нет."
+
+    lines = [f"🟢 <b>Подписчики за {days} дней ({len(active)})</b>\n"]
+    now = time.time()
+
+    for rec in active:
+        display_name = rec.get("lead_name") or rec.get("full_name") or "Без имени"
+        username = f"@{rec['username']}" if rec.get("username") else "без username"
+        uid = rec.get("id", "?")
+        last_seen = int(now - rec.get("last_seen", now))
+        if last_seen < 3600:
+            ago = f"{max(1, last_seen // 60)} мин назад"
+        elif last_seen < 86400:
+            ago = f"{last_seen // 3600} ч назад"
+        else:
+            ago = f"{last_seen // 86400} дн назад"
+
+        stage = rec.get("stage") or "—"
+        contact = rec.get("contact") or "—"
+
+        lines.append(
+            f"👤 <b>{html.escape(str(display_name))}</b> ({html.escape(username)}, ID: <code>{uid}</code>)\n"
+            f"   ⏱ {ago} | 🏷 {html.escape(str(stage))} | 📞 {html.escape(str(contact))}"
+        )
+
+    return "\n\n".join(lines)
+
+
+def is_admin_stats_query(text: str) -> bool:
+    if not text:
+        return False
+    t = text.lower()
+    triggers = [
+        "сколько ща подписан", "сколько подписан", "кто подписан", "список подпис",
+        "список польз", "кто в базе", "сколько в базе", "сколько людей", "сколько человек",
+        "статистик", "покажи базу", "покажи польз", "покажи подпис",
+        "как его зовут", "как зовут", "имя подпис", "какие имена", "кто у нас",
+        "подписчики", "активные пользователи", "лиды", "клиенты в базе"
+    ]
+    return any(tr in t for tr in triggers)
+
+
 async def safe_reply(message: types.Message, text: str):
-    text = md_to_html(text)
     try:
         await message.reply(text, parse_mode=ParseMode.HTML)
     except Exception:
@@ -344,7 +295,6 @@ async def safe_reply(message: types.Message, text: str):
 
 
 async def safe_send(chat_id, text: str):
-    text = md_to_html(text)
     try:
         await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML)
     except Exception:
@@ -371,7 +321,6 @@ async def stream_dify_response(payload, headers):
                         data = json.loads(data_str)
                         if data.get("event") in ["message", "agent_message"]:
                             answer_text += data.get("answer", "")
-
                         if data.get("conversation_id"):
                             conversation_id = data.get("conversation_id")
                     except json.JSONDecodeError:
@@ -446,29 +395,10 @@ async def upload_to_dify(file_bytes: bytes, filename: str, mime_type: str, user_
             return data["id"]
 
 
-async def transcribe_audio_dify(file_bytes: bytes, user_id: str) -> str:
-    url = "https://api.dify.ai/v1/audio-to-text"
-    headers = {"Authorization": f"Bearer {DIFY_API_KEY}"}
-    form = aiohttp.FormData()
-    form.add_field("file", file_bytes, filename="voice.mp3", content_type="audio/mpeg")
-    form.add_field("user", str(user_id))
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, data=form) as resp:
-                if resp.status != 200:
-                    return ""
-                data = await resp.json()
-                return str(data.get("text", "")).strip()
-    except Exception as e:
-        print("STT ошибка:", e)
-        return ""
-
-
 async def notify_admin(text: str):
     if not ADMIN_ID:
         print("ADMIN_ID не задан! Уведомление не отправлено.")
         return
-    text = md_to_html(text)
     try:
         chunks = [text[i:i + 3800] for i in range(0, len(text), 3800)]
         for chunk in chunks:
@@ -503,10 +433,11 @@ async def send_stage_notification(
     clean_bot_answer: str,
     stage_info: str
 ):
-    track_tg_user(user_obj, stage_info)
+    rec = upsert_subscriber(user_obj, user_msg_text, stage_info)
 
     username = f"@{user_obj.username}" if user_obj.username else "без username"
-    client_label = f"{html.escape(user_obj.full_name)} ({html.escape(username)}, ID: <code>{user_obj.id}</code>)"
+    lead_name = rec.get("lead_name") or user_obj.full_name
+    client_label = f"{html.escape(str(lead_name))} ({html.escape(username)}, ID: <code>{user_obj.id}</code>)"
     client_msg_safe = html.escape(user_msg_text[:1000])
     bot_answer_safe = html.escape(clean_bot_answer[:2000])
     info_lower = stage_info.lower()
@@ -519,9 +450,11 @@ async def send_stage_notification(
     else:
         header = "🟢 <b>ЭТАП 1 — НАЧАЛО ПЕРЕПИСКИ</b>"
 
+    contact_note = f"\n📞 <b>Контакт в базе:</b> {html.escape(rec.get('contact', '—'))}" if rec.get("contact") else ""
+
     text = (
         f"{header}\n\n"
-        f"👤 <b>Клиент:</b> {client_label}\n"
+        f"👤 <b>Клиент:</b> {client_label}{contact_note}\n"
         f"📝 <b>Написал:</b> {client_msg_safe}\n\n"
         f"🏷 <b>Этап:</b> {info_safe}\n\n"
         f"🤖 <b>Ответ Макса:</b>\n{bot_answer_safe}"
@@ -547,8 +480,6 @@ def build_start_text_for_client():
 
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
-    global last_guest_id
-
     user_id = str(message.from_user.id)
     is_admin = (ADMIN_ID is not None and message.from_user.id == ADMIN_ID)
 
@@ -556,22 +487,14 @@ async def cmd_start(message: types.Message):
         await safe_reply(
             message,
             "👋 <b>Привет, Босс!</b> Я на связи.\n\n"
-            "Команды или обычный текст:\n"
-            "<code>/stats</code> или «какая статистика»\n"
-            "<code>/active</code> или «кто на связи»\n"
-            "<code>/broadcast текст</code> или «рассылка: текст»\n"
-            "<code>/promo текст</code>\n"
-            "<code>/guest текст</code> — передать последнему гостю"
+            "Команды для тебя:\n"
+            "• /stats или /subs — все подписчики за 25 дней\n"
+            "• /guest текст — передать предложение последнему гостю\n\n"
+            "Также можешь просто спросить: <i>«сколько подписано»</i>, <i>«как его зовут»</i>, <i>«покажи базу»</i>."
         )
         return
 
-    active_guests[user_id] = {
-        "name": message.from_user.full_name,
-        "username": message.from_user.username or "",
-        "last_seen": time.time(),
-    }
-    last_guest_id = user_id
-    track_tg_user(message.from_user, "1 | Этап: Начало переписки")
+    upsert_subscriber(message.from_user, "/start")
 
     await safe_reply(message, build_start_text_for_client())
 
@@ -586,23 +509,23 @@ async def cmd_start(message: types.Message):
 
         source_note = f"\n🔗 <b>Источник/метка:</b> <code>{payload}</code>" if payload else ""
 
+        active_count = len(get_active_subscribers(SUBSCRIBERS_DAYS))
+
         await notify_admin(
             f"🟢 <b>ЭТАП 1 — НОВЫЙ ПОЛЬЗОВАТЕЛЬ ОТКРЫЛ БОТА (Начало переписки)</b>\n\n"
             f"👤 <b>Клиент:</b> {html.escape(message.from_user.full_name)} "
             f"({html.escape(username)}, ID: <code>{message.from_user.id}</code>){source_note}\n"
-            f"💬 <b>Действие:</b> нажал(а) «Запустить» (/start)"
+            f"💬 <b>Действие:</b> нажал(а) «Запустить» (/start)\n"
+            f"📊 <b>Всего в базе за {SUBSCRIBERS_DAYS} дней:</b> {active_count}"
         )
 
 
-def extract_guide_by_text(text: str):
-    t = (text or "").lower()
-    if any(k in t for k in ["окупаем", "бюджет", "реклам", "директ", "продвижен", "трафик", "маркетинг", "калькулятор"]):
-        return GUIDES["3"]
-    if any(k in t for k in ["сайт", "лендинг", "магазин", "веб"]):
-        return GUIDES["1"]
-    if any(k in t for k in ["бот", "ии", "нейросет", "автоматизац", "чатбот", "ассистент"]):
-        return GUIDES["2"]
-    return GUIDES["3"]
+@dp.message(lambda m: m.text in ("/stats", "/subs"))
+async def cmd_stats(message: types.Message):
+    if ADMIN_ID and message.from_user.id == ADMIN_ID:
+        await safe_reply(message, format_subscribers_report(SUBSCRIBERS_DAYS))
+    else:
+        await safe_reply(message, "Команда доступна только руководителю.")
 
 
 def detect_guide_choice(text: str):
@@ -628,23 +551,21 @@ def detect_guide_choice(text: str):
             if kw in t_clean:
                 return guide
 
-    return extract_guide_by_text(t_clean)
+    return None
 
 
 async def handle_admin_to_guest(message: types.Message, admin_text: str):
-    global last_guest_id
-
-    if not last_guest_id or last_guest_id not in active_guests:
+    active = get_active_subscribers(SUBSCRIBERS_DAYS)
+    if not active:
         await safe_reply(
             message,
-            "⚠️ Сейчас нет активных гостей, кому можно передать предложение. "
-            "Дождись, пока кто-нибудь напишет боту, и повтори."
+            f"⚠️ Сейчас нет активных гостей за последние {SUBSCRIBERS_DAYS} дней, кому можно передать предложение."
         )
         return
 
-    guest_id = last_guest_id
-    guest_info = active_guests.get(guest_id, {})
-    guest_name = guest_info.get("name", "Гость")
+    guest_rec = active[0]
+    guest_id = str(guest_rec["id"])
+    guest_name = guest_rec.get("lead_name") or guest_rec.get("full_name", "Гость")
 
     guest_conv_id = user_conversations.get(guest_id, "")
     if not guest_conv_id:
@@ -680,22 +601,14 @@ async def handle_admin_to_guest(message: types.Message, admin_text: str):
             await safe_reply(message, "⚠️ Dify не вернул текст для гостя. Попробуй ещё раз.")
             return
 
-        try:
-            await safe_send(chat_id=guest_id, text=clean_answer)
-        except Exception as e:
-            err = str(e).lower()
-            if "blocked" in err or "forbidden" in err or "chat not found" in err:
-                if guest_id in state["tg_users"]:
-                    state["tg_users"][guest_id]["blocked"] = True
-                    save_state()
-            raise
+        await safe_send(chat_id=guest_id, text=clean_answer)
 
-        if guest_id in active_guests:
-            active_guests[guest_id]["last_seen"] = time.time()
+        subscribers[guest_id]["last_seen"] = time.time()
+        save_subscribers()
 
         await notify_admin(
             f"✅ <b>ПРЕДЛОЖЕНИЕ ОТПРАВЛЕНО ГОСТЮ</b>\n\n"
-            f"👤 <b>Кому:</b> {html.escape(guest_name)} (ID: <code>{guest_id}</code>)\n"
+            f"👤 <b>Кому:</b> {html.escape(str(guest_name))} (ID: <code>{guest_id}</code>)\n"
             f"📝 <b>Твоё указание:</b> {html.escape(admin_text)}\n\n"
             f"🤖 <b>Отправлено гостю:</b>\n{html.escape(clean_answer)}"
         )
@@ -706,99 +619,44 @@ async def handle_admin_to_guest(message: types.Message, admin_text: str):
 
 @dp.message()
 async def handle_message(message: types.Message):
-    global last_guest_id
-
     if message.text and message.text.startswith("/"):
-        if ADMIN_ID and message.from_user.id == ADMIN_ID:
-            if message.text.startswith("/stats"):
-                await safe_reply(message, build_stats_text())
-                return
-            if message.text.startswith("/active"):
-                await safe_reply(message, build_active_text(24))
-                return
-            if message.text.startswith("/guest"):
-                admin_text = message.text[len("/guest"):].strip()
-                if admin_text:
-                    await handle_admin_to_guest(message, admin_text)
-                else:
-                    await safe_reply(message, "Использование: <code>/guest Предложи гостю скидку 10 000 рублей</code>")
-                return
-            if message.text.startswith("/broadcast") or message.text.startswith("/promo"):
-                cmd = "/broadcast" if message.text.startswith("/broadcast") else "/promo"
-                promo_text = message.text[len(cmd):].strip()
-                if not promo_text and message.reply_to_message:
-                    promo_text = message.reply_to_message.text or ""
-                if not promo_text:
-                    await safe_reply(message, f"Напишите: <code>{cmd} Текст рассылки</code> или ответьте на сообщение командой.")
-                    return
-                sent, failed, blocked = await broadcast_to_tg(promo_text)
-                await safe_reply(
-                    message,
-                    f"📣 <b>Рассылка завершена</b>\n"
-                    f"Доставлено: {sent}\n"
-                    f"Ошибок: {failed}\n"
-                    f"Заблокировали: {blocked}"
-                )
-                return
+        if message.text.startswith("/guest") and ADMIN_ID and message.from_user.id == ADMIN_ID:
+            admin_text = message.text[len("/guest"):].strip()
+            if admin_text:
+                await handle_admin_to_guest(message, admin_text)
+            else:
+                await safe_reply(message, "Использование: <code>/guest Предложи гостю скидку 10 000 рублей</code>")
         return
 
     user_id = str(message.from_user.id)
     is_admin = (ADMIN_ID is not None and message.from_user.id == ADMIN_ID)
 
     if is_admin and message.text:
-        action, payload = detect_admin_natural(message.text)
-        if action == "stats":
-            await safe_reply(message, build_stats_text())
-            return
-        if action == "active":
-            await safe_reply(message, build_active_text(24))
-            return
-        if action in ("promo", "promo_active"):
-            if not payload:
-                await safe_reply(message, "Услышал про рассылку, но не понял текст. Напишите: <code>Рассылка: ваш текст</code>")
-                return
-            sent, failed, blocked = await broadcast_to_tg(
-                payload,
-                only_active_hours=24 if action == "promo_active" else 0
-            )
-            await safe_reply(
-                message,
-                f"📣 <b>Рассылка завершена</b>\nДоставлено: {sent}\nОшибок: {failed}\nЗаблокировали: {blocked}"
-            )
+        lower = message.text.lower()
+
+        if is_admin_stats_query(message.text):
+            if "за 24" in lower:
+                await safe_reply(message, format_subscribers_report(1))
+            else:
+                await safe_reply(message, format_subscribers_report(SUBSCRIBERS_DAYS))
             return
 
-        lower = message.text.lower()
         has_action = any(k in lower for k in ADMIN_TO_GUEST_ACTIONS)
         has_target = any(k in lower for k in ADMIN_TO_GUEST_TARGETS)
-
         if has_action and has_target:
             await handle_admin_to_guest(message, message.text)
             return
 
     if not is_admin:
-        active_guests[user_id] = {
-            "name": message.from_user.full_name,
-            "username": message.from_user.username or "",
-            "last_seen": time.time(),
-        }
-        last_guest_id = user_id
-        track_tg_user(message.from_user)
+        upsert_subscriber(message.from_user, message.text or "[голосовое]")
 
     conversation_id = user_conversations.get(user_id, "")
-    if not conversation_id:
-        rec = state["tg_users"].get(user_id, {})
-        if rec.get("conversation_id"):
-            conversation_id = rec["conversation_id"]
-            user_conversations[user_id] = conversation_id
     is_first_contact = False
 
     if not conversation_id:
         conversation_id = await get_last_conversation_id(user_id)
         if conversation_id:
             user_conversations[user_id] = conversation_id
-            if user_id in state["tg_users"]:
-                state["tg_users"][user_id]["conversation_id"] = conversation_id
-                save_state()
         else:
             if user_id not in notified_new_users:
                 is_first_contact = True
@@ -810,6 +668,7 @@ async def handle_message(message: types.Message):
         chosen_guide = detect_guide_choice(message.text)
         if chosen_guide:
             await safe_reply(message, chosen_guide["text"])
+            upsert_subscriber(message.from_user, message.text, "2 | Этап: Консультация / предложение (выбран гайд)")
             await send_stage_notification(
                 user_obj=message.from_user,
                 user_msg_text=f"[Выбор бесплатного гайда] {message.text}",
@@ -833,30 +692,6 @@ async def handle_message(message: types.Message):
             ogg_bytes = ogg_io.getvalue()
 
             mp3_bytes = await convert_ogg_to_mp3(ogg_bytes)
-
-            if is_admin:
-                transcript = await transcribe_audio_dify(mp3_bytes, user_id)
-                if transcript:
-                    action, promo_payload = detect_admin_natural(transcript)
-                    if action == "stats":
-                        await safe_reply(message, build_stats_text())
-                        return
-                    if action == "active":
-                        await safe_reply(message, build_active_text(24))
-                        return
-                    if action in ("promo", "promo_active"):
-                        if not promo_payload:
-                            await safe_reply(message, "Услышал про рассылку, но не понял текст. Скажите: «Рассылка: ваш текст»")
-                            return
-                        sent, failed, blocked = await broadcast_to_tg(
-                            promo_payload,
-                            only_active_hours=24 if action == "promo_active" else 0
-                        )
-                        await safe_reply(
-                            message,
-                            f"📣 <b>Рассылка завершена</b>\nДоставлено: {sent}\nОшибок: {failed}\nЗаблокировали: {blocked}"
-                        )
-                        return
 
             upload_file_id = await upload_to_dify(
                 mp3_bytes,
@@ -910,18 +745,11 @@ async def handle_message(message: types.Message):
 
         if new_conv_id:
             user_conversations[user_id] = new_conv_id
-            if user_id in state["tg_users"]:
-                state["tg_users"][user_id]["conversation_id"] = new_conv_id
-                save_state()
 
         stage_match = re.search(r"\[\[STAGE:(.*?)\]\]", raw_answer, flags=re.DOTALL | re.IGNORECASE)
         stage_from_ai = stage_match.group(1).strip() if stage_match else ""
 
         clean_answer = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_answer, flags=re.DOTALL | re.IGNORECASE).strip()
-
-        if clean_answer and ("[ссылка на гайд]" in clean_answer.lower() or "ссылка на гайд" in clean_answer.lower()):
-            g = extract_guide_by_text(client_msg_for_admin + " " + clean_answer)
-            clean_answer = g["text"]
 
         if clean_answer:
             await safe_reply(message, clean_answer)
@@ -941,173 +769,9 @@ async def handle_message(message: types.Message):
         await safe_reply(message, f"Ошибочка: {e}")
 
 
-SITE_ALLOWED_ORIGINS = {
-    "https://fest-vedu.ru",
-    "https://www.fest-vedu.ru",
-}
-
-
-def _site_cors_headers(request):
-    origin = request.headers.get("Origin", "")
-    headers = {"Vary": "Origin"}
-    if origin in SITE_ALLOWED_ORIGINS:
-        headers["Access-Control-Allow-Origin"] = origin
-        headers["Access-Control-Allow-Methods"] = "POST, OPTIONS"
-        headers["Access-Control-Allow-Headers"] = "Content-Type"
-    return headers
-
-
-async def site_chat_options(request: web.Request):
-    return web.Response(status=204, headers=_site_cors_headers(request))
-
-
-async def site_chat(request: web.Request):
-    headers_out = _site_cors_headers(request)
-    origin = request.headers.get("Origin", "")
-    if origin not in SITE_ALLOWED_ORIGINS:
-        return web.json_response({"ok": False, "error": "Origin not allowed"}, status=403, headers=headers_out)
-    if not DIFY_API_KEY:
-        return web.json_response({"ok": False, "error": "DIFY_API_KEY is not configured"}, status=503, headers=headers_out)
-
-    try:
-        data = await request.json()
-    except Exception:
-        return web.json_response({"ok": False, "error": "Expected JSON"}, status=400, headers=headers_out)
-
-    query = str(data.get("message", "")).strip()[:6000]
-    visitor_id = re.sub(r"[^a-zA-Z0-9_\-]", "", str(data.get("visitor_id", "")))[:100]
-    conversation_id = str(data.get("conversation_id", "")).strip()[:200]
-    visitor_name = str(data.get("visitor_name", "Посетитель сайта")).strip()[:120]
-    if not query or not visitor_id:
-        return web.json_response({"ok": False, "error": "message and visitor_id are required"}, status=400, headers=headers_out)
-
-    dify_payload = {
-        "inputs": {},
-        "query": query,
-        "response_mode": "streaming",
-        "user": "site_" + visitor_id,
-    }
-    if conversation_id:
-        dify_payload["conversation_id"] = conversation_id
-    dify_headers = {
-        "Authorization": f"Bearer {DIFY_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    answer_parts = []
-    new_conversation_id = conversation_id
-    try:
-        timeout = aiohttp.ClientTimeout(total=150)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                "https://api.dify.ai/v1/chat-messages",
-                json=dify_payload,
-                headers=dify_headers,
-            ) as resp:
-                if resp.status != 200:
-                    detail = (await resp.text())[:1000]
-                    return web.json_response({"ok": False, "error": f"Dify API {resp.status}: {detail}"}, status=502, headers=headers_out)
-                async for raw_line in resp.content:
-                    line = raw_line.decode("utf-8", errors="ignore").strip()
-                    if not line.startswith("data:"):
-                        continue
-                    raw_event = line[5:].strip()
-                    if raw_event == "[DONE]":
-                        break
-                    try:
-                        event = json.loads(raw_event)
-                    except json.JSONDecodeError:
-                        continue
-                    if event.get("conversation_id"):
-                        new_conversation_id = event["conversation_id"]
-                    if event.get("event") in ("agent_message", "message"):
-                        piece = event.get("answer", "")
-                        if piece:
-                            answer_parts.append(piece)
-                    if event.get("event") == "message_end" and event.get("conversation_id"):
-                        new_conversation_id = event["conversation_id"]
-    except asyncio.TimeoutError:
-        return web.json_response({"ok": False, "error": "Dify response timed out"}, status=504, headers=headers_out)
-    except Exception as exc:
-        print("Ошибка чата сайта:", repr(exc))
-        return web.json_response({"ok": False, "error": "Chat service temporarily unavailable"}, status=502, headers=headers_out)
-
-    answer = "".join(answer_parts).strip()
-    if not answer:
-        answer = "Не удалось получить ответ. Попробуйте ещё раз."
-
-    stage = classify_stage(not bool(conversation_id), query, "")
-    track_site_visitor(visitor_id, visitor_name, query, str(new_conversation_id or ""))
-
-    notification = (
-        "🌐 <b>СООБЩЕНИЕ С САЙТА</b>\n\n"
-        f"👤 <b>Посетитель:</b> {html.escape(visitor_name)}\n"
-        f"🆔 <b>ID:</b> <code>{html.escape(visitor_id)}</code>\n"
-        f"💬 <b>Диалог:</b> <code>{html.escape(str(new_conversation_id or '—'))}</code>\n\n"
-        f"📝 <b>Сообщение:</b>\n{html.escape(query[:2500])}\n\n"
-        f"🤖 <b>Макс:</b>\n{html.escape(answer[:3000])}\n\n"
-        f"🏷 <b>Этап:</b> {html.escape(stage)}"
-    )
-    await notify_admin(notification)
-    return web.json_response(
-        {"ok": True, "answer": answer, "conversation_id": new_conversation_id},
-        headers=headers_out,
-    )
-
-
-async def dify_notify(request: web.Request):
-    if not BRIDGE_WEBHOOK_SECRET:
-        return web.json_response({"ok": False, "error": "BRIDGE_WEBHOOK_SECRET is not configured"}, status=503)
-
-    supplied_secret = request.headers.get("X-Bridge-Secret", "")
-    if not supplied_secret or not __import__("hmac").compare_digest(supplied_secret, BRIDGE_WEBHOOK_SECRET):
-        return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
-
-    try:
-        payload = await request.json()
-    except Exception:
-        return web.json_response({"ok": False, "error": "Expected JSON"}, status=400)
-
-    visitor = str(payload.get("visitor_name") or payload.get("user") or "Посетитель сайта")[:200]
-    visitor_id = str(payload.get("visitor_id") or payload.get("user_id") or "не указан")[:200]
-    conversation_id = str(payload.get("conversation_id") or "не указан")[:200]
-    user_message = str(payload.get("message") or payload.get("query") or "")[:3000]
-    bot_answer = str(payload.get("answer") or payload.get("response") or "")[:4000]
-    stage = str(payload.get("stage") or "2 | Этап: Консультация / предложение")[:300]
-
-    if not user_message and not bot_answer:
-        return web.json_response({"ok": False, "error": "message/query or answer/response is required"}, status=400)
-
-    track_site_visitor(visitor_id, visitor, user_message, conversation_id if conversation_id != "не указан" else "")
-
-    stage_lower = stage.lower()
-    if stage_lower.startswith("3") or "заявк" in stage_lower or "контакт" in stage_lower:
-        header = "🔥 <b>САЙТ — ЭТАП 3: ЗАЯВКА / КОНТАКТ</b>"
-    elif stage_lower.startswith("1") or "начало" in stage_lower:
-        header = "🟢 <b>САЙТ — НОВЫЙ ДИАЛОГ</b>"
-    else:
-        header = "📌 <b>САЙТ — КОНСУЛЬТАЦИЯ</b>"
-
-    message_text = (
-        f"{header}\n\n"
-        f"🌐 <b>Источник:</b> сайт fest-vedu.ru\n"
-        f"👤 <b>Посетитель:</b> {html.escape(visitor)}\n"
-        f"🆔 <b>ID посетителя:</b> <code>{html.escape(visitor_id)}</code>\n"
-        f"💬 <b>ID диалога:</b> <code>{html.escape(conversation_id)}</code>\n\n"
-        f"📝 <b>Сообщение:</b>\n{html.escape(user_message or '—')}\n\n"
-        f"🤖 <b>Ответ Макса:</b>\n{html.escape(bot_answer or '—')}\n\n"
-        f"🏷 <b>Этап:</b> {html.escape(stage)}"
-    )
-    await notify_admin(message_text)
-    return web.json_response({"ok": True})
-
-
 async def web_server():
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="Bot is alive!"))
-    app.router.add_post("/dify-notify", dify_notify)
-    app.router.add_options("/site-chat", site_chat_options)
-    app.router.add_post("/site-chat", site_chat)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", 8080)))
@@ -1115,9 +779,9 @@ async def web_server():
 
 
 async def main():
+    load_subscribers()
     if not ADMIN_ID:
         print("ВНИМАНИЕ: переменная ADMIN_ID не задана!")
-    load_state()
     await bot.delete_webhook(drop_pending_updates=True)
     asyncio.create_task(web_server())
     await dp.start_polling(bot)
