@@ -280,14 +280,24 @@ def is_admin_stats_query(text: str) -> bool:
     if not text:
         return False
     t = text.lower()
-    triggers = [
-        "сколько ща подписан", "сколько подписан", "кто подписан", "список подпис",
-        "список польз", "кто в базе", "сколько в базе", "сколько людей", "сколько человек",
+
+    direct_triggers = [
         "статистик", "покажи базу", "покажи польз", "покажи подпис",
-        "как его зовут", "как зовут", "имя подпис", "какие имена", "кто у нас",
-        "подписчики", "активные пользователи", "лиды", "клиенты в базе"
+        "покажи людей", "покажи народ", "как его зовут", "как зовут",
+        "имя подпис", "какие имена", "список подпис", "список польз",
+        "лиды", "клиенты в базе"
     ]
-    return any(tr in t for tr in triggers)
+    if any(tr in t for tr in direct_triggers):
+        return True
+
+    has_count = any(w in t for w in [
+        "сколько", "скок", "скока", "число", "количеств", "колво", "кол-во", "кто"
+    ])
+    has_people = any(w in t for w in [
+        "подпис", "народу", "народ", "людей", "человек", "польз",
+        "базе", "база", "базу", "лид", "клиент", "юзер", "аудитор"
+    ])
+    return has_count and has_people
 
 
 # === АВТО-УКРАШЕНИЕ (ТЁПЛОЕ, БЕЗ КРАСНЫХ ЛИНИЙ BLOCKQUOTE) ===
@@ -362,6 +372,10 @@ def beautify_ai_response(raw_text: str) -> str:
     text = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
     text = PLACEHOLDER_LINK_REGEX.sub("", text)
 
+    # Возвращаем нормальные теги, если Dify прислал &lt;b&gt;
+    text = html.unescape(text)
+
+    # Убираем blockquote / цитаты, чтобы не было красных линий
     text = re.sub(r"</?blockquote[^>]*>", "", text, flags=re.IGNORECASE)
     text = re.sub(r"(?m)^\s*>\s?", "", text)
 
@@ -474,6 +488,33 @@ async def safe_send(chat_id, text: str):
         except Exception:
             plain = re.sub(r"<[^>]+>", "", chunk)
             await bot.send_message(chat_id=chat_id, text=plain, parse_mode=None)
+
+
+async def get_weather_text(text: str) -> str:
+    lower = text.lower()
+    location = "Limassol,Cyprus"
+
+    if "кипр" in lower:
+        location = "Limassol,Cyprus"
+    elif "москв" in lower:
+        location = "Moscow"
+    elif "питер" in lower or "санкт-петербург" in lower:
+        location = "Saint Petersburg"
+    else:
+        m = re.search(r"(?:в|во)\s+([А-Яа-яA-Za-z\-]+)", text)
+        if m:
+            location = m.group(1)
+
+    url = f"https://wttr.in/{location}?format=3&lang=ru"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status == 200:
+                    data = await resp.text()
+                    return data.strip()
+    except Exception as e:
+        print("Ошибка получения погоды:", e)
+    return ""
 
 
 async def stream_dify_response(payload, headers):
@@ -738,16 +779,9 @@ def is_guide_refusal(text: str) -> bool:
 
 
 def detect_guide_request(text: str, last_bot_answer: str = ""):
-    """
-    Возвращает:
-      - GUIDE dict — если пользователь явно выбрал гайд;
-      - "MENU" — если попросил гайд, но не уточнил тему;
-      - None — если это не запрос гайда (в т.ч. отказ/жалоба).
-    """
     if not text:
         return None
 
-    # Если человек отказывается/возмущается — НЕ шлём гайд, пусть ответит Dify
     if is_guide_refusal(text):
         return None
 
@@ -755,11 +789,9 @@ def detect_guide_request(text: str, last_bot_answer: str = ""):
     t_clean = re.sub(r"[^\w\s]", "", t).strip()
     words = t_clean.split()
 
-    # 1. Точный выбор цифрой (сообщение состоит только из 1/2/3)
     if t_clean in GUIDES:
         return GUIDES[t_clean]
 
-    # 2. Точные короткие подтверждения (только если это короткая фраза и бот до этого предложил гайд)
     short_confirmations = {
         "покажи", "давай", "скинь", "отправь", "хочу", "можно", "да", "ок",
         "покажи пожалуйста", "давай покажи", "скинь пожалуйста", "давай скинь",
@@ -773,21 +805,17 @@ def detect_guide_request(text: str, last_bot_answer: str = ""):
                 return guide
             return "MENU"
 
-    # 3. Явная просьба гайда (должны быть и глагол-просьба, и слово гайд/пособие/материал)
     guide_words = ("гайд", "пособие", "инструкц", "руководств", "материал")
     request_words = ("скинь", "дай", "покажи", "пришли", "отправь", "хочу", "можно", "давай", "получить")
 
     has_guide_word = any(gw in t_clean for gw in guide_words)
     has_request_word = any(rw in words or rw in t_clean for rw in request_words)
 
-    # Разрешаем короткие явные команды типа "гайд 1", "гайд по сайтам"
     if has_guide_word and (has_request_word or len(words) <= 4):
-        # Проверяем цифру в словах
         for key in GUIDES:
             if key in words:
                 return GUIDES[key]
 
-        # Проверяем тему в тексте
         for key, guide in GUIDES.items():
             for kw in guide["keywords"]:
                 if kw in ("1", "2", "3"):
@@ -795,7 +823,6 @@ def detect_guide_request(text: str, last_bot_answer: str = ""):
                 if kw in t_clean:
                     return guide
 
-        # Если тема не указана, но в прошлом ответе бота была тема
         if last_bot_answer:
             guide = find_guide_in_text(last_bot_answer)
             if guide:
@@ -930,6 +957,19 @@ async def handle_message(message: types.Message):
 
     if user_id not in notified_new_users:
         notified_new_users.add(user_id)
+
+    # Обработка запросов про погоду (через wttr.in, без Dify)
+    if message.text and "погод" in message.text.lower():
+        weather_text = await get_weather_text(message.text)
+        if weather_text:
+            reply_text = (
+                f"☀️ <b>Погода сейчас:</b>\n"
+                f"<code>{html.escape(weather_text)}</code>\n\n"
+                f"🧡 Если нужно, могу подсказать, как одеться или что-то ещё!"
+            )
+            await safe_reply(message, reply_text)
+            user_last_bot_answer[user_id] = reply_text
+            return
 
     # Перехват запроса гайда (цифра, точное «покажи», явная просьба; отказы игнорируются)
     if message.text:
