@@ -2,6 +2,7 @@ import os
 import io
 import re
 import time
+import math
 import html
 import json
 import asyncio
@@ -9,6 +10,7 @@ import aiohttp
 import subprocess
 import tempfile
 import imageio_ffmpeg
+from PIL import Image, ImageDraw, ImageFont
 from aiogram import Bot, Dispatcher, types
 from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
@@ -43,6 +45,9 @@ subscribers = {}
 started_notified = set()
 notified_new_users = set()
 
+# Кэш сгенерированных картинок (в байтах)
+card_cache = {}
+
 # Ключевые слова для этапа 3
 HANDOFF_KEYWORDS = [
     "руководител", "менеджер", "позвони", "перезвон", "связь", "связаться",
@@ -55,6 +60,12 @@ EMAIL_REGEX = re.compile(r"[\w\.-]+@[\w\.-]+\.\w+")
 # Бесплатные гайды (тёплое оформление, без blockquote и без ссылок)
 GUIDES = {
     "1": {
+        "key": "1",
+        "emoji": "🌐",
+        "badge": "ГАЙД 01",
+        "big_num": "01",
+        "accent": (255, 138, 43),
+        "subtitle": "Цель • Структура • Контент • Заявки",
         "title": "Гайд по созданию сайтов",
         "keywords": ["1", "сайт", "лендинг", "интернет-магазин", "магазин", "свадеб"],
         "text": (
@@ -85,6 +96,12 @@ GUIDES = {
         )
     },
     "2": {
+        "key": "2",
+        "emoji": "🤖",
+        "badge": "ГАЙД 02",
+        "big_num": "02",
+        "accent": (255, 110, 64),
+        "subtitle": "Консультация 24/7 • Заявки • Воронка",
         "title": "Гайд по ИИ-ботам и автоматизации",
         "keywords": ["2", "бот", "ии", "нейросет", "автоматизац"],
         "text": (
@@ -105,7 +122,13 @@ GUIDES = {
         )
     },
     "3": {
-        "title": "Гайд по рекламе и расчёту окупаемости",
+        "key": "3",
+        "emoji": "🚀",
+        "badge": "ГАЙД 03",
+        "big_num": "03",
+        "accent": (255, 173, 51),
+        "subtitle": "Оффер • Воронка • CTR / CPL / ROMI",
+        "title": "Гайд по рекламе и окупаемости",
         "keywords": [
             "3", "реклам", "продвижен", "трафик", "маркетинг",
             "окупаем", "расчет", "расчёт", "бюджет", "cpl", "ctr"
@@ -140,6 +163,239 @@ ADMIN_TO_GUEST_ACTIONS = [
 ADMIN_TO_GUEST_TARGETS = [
     "гост", "клиент", "пользовател", "собеседник", "ему"
 ]
+
+
+# === ГЕНЕРАЦИЯ ТЁПЛЫХ КАРТОЧЕК-ИЛЛЮСТРАЦИЙ ===
+
+def find_font(size: int, bold: bool = True):
+    paths = []
+    if bold:
+        paths += [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            "C:/Windows/Fonts/arialbd.ttf",
+        ]
+    else:
+        paths += [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+        ]
+
+    for p in paths:
+        if os.path.exists(p):
+            try:
+                return ImageFont.truetype(p, size)
+            except Exception:
+                pass
+
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def wrap_text(draw, text: str, font, max_width: int):
+    words = text.split()
+    lines = []
+    current = ""
+    for w in words:
+        test = f"{current} {w}".strip()
+        bbox = draw.textbbox((0, 0), test, font=font)
+        width = bbox[2] - bbox[0]
+        if width <= max_width or not current:
+            current = test
+        else:
+            lines.append(current)
+            current = w
+    if current:
+        lines.append(current)
+    return lines
+
+
+def generate_warm_card(
+    badge: str,
+    title: str,
+    subtitle: str,
+    big_num: str,
+    accent: tuple = (255, 140, 40),
+    footer: str = "Макс • ИИ-ассистент"
+) -> bytes:
+    W, H = 1000, 500
+    # Градиентный фон (тёмно-тёплый)
+    base = Image.new("RGB", (1, H))
+    draw_base = ImageDraw.Draw(base)
+    for y in range(H):
+        t = y / (H - 1)
+        r = int(26 + (58 - 26) * t)
+        g = int(15 + (28 - 15) * t)
+        b = int(10 + (16 - 10) * t)
+        draw_base.point((0, y), fill=(r, g, b))
+    img = base.resize((W, H), Image.BILINEAR).convert("RGBA")
+
+    # Светящиеся тёплые круги
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ov_draw = ImageDraw.Draw(overlay)
+
+    ar, ag, ab = accent
+
+    # Большое свечение справа
+    for rad, alpha in [(260, 26), (190, 36), (120, 48)]:
+        ov_draw.ellipse(
+            [W - 210 - rad, H // 2 - rad + 15, W - 210 + rad, H // 2 + rad + 15],
+            fill=(ar, ag, ab, alpha)
+        )
+
+    # Маленькое свечение слева сверху
+    for rad, alpha in [(160, 18), (100, 28)]:
+        ov_draw.ellipse(
+            [-60 - rad // 2, -60 - rad // 2, -60 + rad // 2, -60 + rad // 2],
+            fill=(255, 190, 80, alpha)
+        )
+
+    img = Image.alpha_composite(img, overlay)
+    draw = ImageDraw.Draw(img)
+
+    # Тонкая тёплая рамка
+    draw.rounded_rectangle(
+        [18, 18, W - 18, H - 18],
+        radius=28,
+        outline=(255, 165, 70, 110),
+        width=2
+    )
+
+    # Крупный номер/эмблема справа
+    big_font = find_font(230, bold=True)
+    big_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    big_draw = ImageDraw.Draw(big_layer)
+    bbox = big_draw.textbbox((0, 0), big_num, font=big_font)
+    bw = bbox[2] - bbox[0]
+    bh = bbox[3] - bbox[1]
+    big_x = W - 210 - bw // 2
+    big_y = H // 2 - bh // 2 - 10
+    big_draw.text((big_x, big_y), big_num, font=big_font, fill=(ar, ag, ab, 90))
+    img = Image.alpha_composite(img, big_layer)
+    draw = ImageDraw.Draw(img)
+
+    # Плашка-бейдж слева сверху
+    badge_font = find_font(24, bold=True)
+    b_bbox = draw.textbbox((0, 0), badge, font=badge_font)
+    b_w = b_bbox[2] - b_bbox[0]
+    b_h = b_bbox[3] - b_bbox[1]
+    pad_x, pad_y = 20, 10
+    badge_rect = [55, 55, 55 + b_w + pad_x * 2, 55 + b_h + pad_y * 2]
+    draw.rounded_rectangle(badge_rect, radius=18, fill=(ar, ag, ab, 235))
+    draw.text(
+        (55 + pad_x, 55 + pad_y - 2),
+        badge,
+        font=badge_font,
+        fill=(24, 14, 8)
+    )
+
+    # Заголовок
+    title_font = find_font(50, bold=True)
+    title_lines = wrap_text(draw, title, title_font, max_width=620)
+    y_text = 135
+    for line in title_lines[:3]:
+        draw.text((55, y_text), line, font=title_font, fill=(255, 245, 230))
+        y_text += 60
+
+    # Подзаголовок
+    sub_font = find_font(26, bold=False)
+    y_text += 10
+    sub_lines = wrap_text(draw, subtitle, sub_font, max_width=600)
+    for line in sub_lines[:3]:
+        draw.text((55, y_text), line, font=sub_font, fill=(255, 208, 145))
+        y_text += 36
+
+    # Разделитель
+    draw.line([(55, H - 95), (320, H - 95)], fill=(ar, ag, ab, 180), width=3)
+
+    # Футер
+    footer_font = find_font(22, bold=False)
+    draw.text((55, H - 78), footer, font=footer_font, fill=(210, 170, 125))
+
+    # Сохраняем в PNG байты
+    out = io.BytesIO()
+    img.convert("RGB").save(out, format="PNG", optimize=True)
+    return out.getvalue()
+
+
+def get_start_card_bytes() -> bytes:
+    if "start" in card_cache:
+        return card_cache["start"]
+    data = generate_warm_card(
+        badge="ОНЛАЙН • 24/7",
+        title="Макс — ваш ИИ-ассистент",
+        subtitle="Бесплатные гайды • Трафик на сайт • Бонус до 10 000 ₽",
+        big_num="AI",
+        accent=(255, 140, 40),
+        footer="Услуги • Консультации • Подарки"
+    )
+    card_cache["start"] = data
+    return data
+
+
+def get_menu_card_bytes() -> bytes:
+    if "menu" in card_cache:
+        return card_cache["menu"]
+    data = generate_warm_card(
+        badge="ПОДАРКИ",
+        title="Бесплатные гайды на выбор",
+        subtitle="Сайты • ИИ-боты и автоматизация • Реклама и окупаемость",
+        big_num="3",
+        accent=(255, 160, 50),
+        footer="Выберите цифру 1, 2 или 3"
+    )
+    card_cache["menu"] = data
+    return data
+
+
+def get_guide_card_bytes(guide_key: str) -> bytes:
+    cache_key = f"guide_{guide_key}"
+    if cache_key in card_cache:
+        return card_cache[cache_key]
+
+    guide = GUIDES.get(guide_key)
+    if not guide:
+        return get_menu_card_bytes()
+
+    data = generate_warm_card(
+        badge=guide["badge"],
+        title=guide["title"],
+        subtitle=guide["subtitle"],
+        big_num=guide["big_num"],
+        accent=guide["accent"],
+        footer="Макс • Бесплатный гайд"
+    )
+    card_cache[cache_key] = data
+    return data
+
+
+async def safe_photo_reply(message: types.Message, photo_bytes: bytes, caption: str):
+    try:
+        buf = types.BufferedInputFile(photo_bytes, filename="card.png")
+        if len(caption) > 1020:
+            await message.reply_photo(
+                photo=buf,
+                caption=caption[:990],
+                parse_mode=ParseMode.HTML
+            )
+            rest = caption[990:].strip()
+            if rest:
+                await safe_reply(message, rest)
+        else:
+            await message.reply_photo(
+                photo=buf,
+                caption=caption,
+                parse_mode=ParseMode.HTML
+            )
+        return True
+    except Exception as e:
+        print("Ошибка отправки фото:", e)
+        return False
 
 
 def load_subscribers():
@@ -372,10 +628,8 @@ def beautify_ai_response(raw_text: str) -> str:
     text = re.sub(r"\[\[STAGE:.*?\]\]", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
     text = PLACEHOLDER_LINK_REGEX.sub("", text)
 
-    # Возвращаем нормальные теги, если Dify прислал &lt;b&gt;
     text = html.unescape(text)
 
-    # Убираем blockquote / цитаты, чтобы не было красных линий
     text = re.sub(r"</?blockquote[^>]*>", "", text, flags=re.IGNORECASE)
     text = re.sub(r"(?m)^\s*>\s?", "", text)
 
@@ -681,16 +935,14 @@ async def send_stage_notification(
 def build_start_text_for_client():
     return (
         "👋 <b>Здравствуйте! Меня зовут Макс, я ваш ИИ-ассистент.</b>\n"
-        "🧡━━━━━━━━━━━━━━━🧡\n"
         "✨ Помогу подобрать услугу, подскажу стоимость и сроки, отвечу на любые вопросы.\n\n"
-        "🎁 <b>В подарок у нас есть бесплатные гайды на выбор:</b>\n"
-        "1️⃣ 🌐 Гайд по созданию сайтов\n"
-        "2️⃣ 🤖 Гайд по ИИ-ботам и автоматизации\n"
-        "3️⃣ 🚀 Гайд по рекламе и расчёту окупаемости\n\n"
-        "🔥 <b>Специальное предложение для новых клиентов:</b>\n"
-        "☀️ <i>А еще помогу запустить <b>бесплатный трафик</b> на ваш сайт и подарю <b>бонус до 10 000 рублей</b> на первый рекламный кабинет! 💰</i>\n\n"
-        "👇 <b>С чего начнём?</b>\n"
-        "Напишите цифру гайда (1, 2 или 3) — пришлю полный текст прямо сюда, без всяких ссылок! Или просто опишите задачу текстом / голосовым. 💛"
+        "🎁 <b>В подарок — бесплатные гайды (напишите 1, 2 или 3):</b>\n"
+        "1️⃣ 🌐 Создание сайтов\n"
+        "2️⃣ 🤖 ИИ-боты и автоматизация\n"
+        "3️⃣ 🚀 Реклама и окупаемость\n\n"
+        "🔥 <b>Бонус для новых клиентов:</b>\n"
+        "☀️ Бесплатный трафик на сайт + <b>до 10 000 ₽</b> на первый рекламный кабинет! 💰\n\n"
+        "👇 Напишите цифру гайда (1–3) или просто опишите задачу текстом / голосовым. 💛"
     )
 
 
@@ -700,7 +952,7 @@ def build_guides_menu_text():
         "1️⃣ 🌐 Гайд по созданию сайтов\n"
         "2️⃣ 🤖 Гайд по ИИ-ботам и автоматизации\n"
         "3️⃣ 🚀 Гайд по рекламе и расчёту окупаемости\n\n"
-        "✨ Напишите цифру <b>1</b>, <b>2</b> или <b>3</b> — и я сразу отправлю полный текст! 🧡"
+        "✨ Напишите цифру <b>1</b>, <b>2</b> или <b>3</b> — и я сразу отправлю полный гайд! 🧡"
     )
 
 
@@ -722,7 +974,10 @@ async def cmd_start(message: types.Message):
 
     upsert_subscriber(message.from_user, "/start")
 
-    await safe_reply(message, build_start_text_for_client())
+    start_text = build_start_text_for_client()
+    sent_photo = await safe_photo_reply(message, get_start_card_bytes(), start_text)
+    if not sent_photo:
+        await safe_reply(message, start_text)
 
     if user_id not in started_notified:
         started_notified.add(user_id)
@@ -844,6 +1099,30 @@ def replace_broken_link_with_guide(clean_answer: str, last_bot_answer: str = "")
                 return f"{guide['text']}\n\n🧡━━━━━━━━━━━━━━━🧡\n{cleaned}"
             return guide["text"]
     return clean_answer
+
+
+async def send_guide_with_card(message: types.Message, guide: dict, user_id: str):
+    guide_key = guide.get("key") or "1"
+    card_bytes = get_guide_card_bytes(guide_key)
+    short_caption = f"{guide['emoji']} <b>{guide['title']}</b>\n🧡 Держите ваш бесплатный гайд!"
+
+    sent_photo = await safe_photo_reply(message, card_bytes, short_caption)
+    await safe_reply(message, guide["text"])
+
+    user_last_bot_answer[user_id] = guide["text"]
+
+    upsert_subscriber(
+        message.from_user,
+        f"[Выбор гайда] {guide['title']}",
+        f"2 | Этап: Консультация / предложение (выдан гайд: {guide['title']})"
+    )
+
+    await send_stage_notification(
+        user_obj=message.from_user,
+        user_msg_text=f"[Выбор бесплатного гайда] {guide['title']}",
+        clean_bot_answer=f"Выдан гайд: {guide['title']} (карточка + полный текст в Telegram)",
+        stage_info="2 | Этап: Консультация / предложение (выдан гайд)"
+    )
 
 
 async def handle_admin_to_guest(message: types.Message, admin_text: str):
@@ -977,25 +1256,14 @@ async def handle_message(message: types.Message):
 
         if guide_res == "MENU":
             menu_text = build_guides_menu_text()
-            await safe_reply(message, menu_text)
+            sent_photo = await safe_photo_reply(message, get_menu_card_bytes(), menu_text)
+            if not sent_photo:
+                await safe_reply(message, menu_text)
             user_last_bot_answer[user_id] = menu_text
             return
 
         if isinstance(guide_res, dict):
-            guide_text = guide_res["text"]
-            await safe_reply(message, guide_text)
-            user_last_bot_answer[user_id] = guide_text
-            upsert_subscriber(
-                message.from_user,
-                f"[Выбор гайда] {message.text}",
-                f"2 | Этап: Консультация / предложение (выдан гайд: {guide_res['title']})"
-            )
-            await send_stage_notification(
-                user_obj=message.from_user,
-                user_msg_text=f"[Выбор бесплатного гайда] {message.text}",
-                clean_bot_answer=f"Выдан гайд: {guide_res['title']} (полным текстом в Telegram)",
-                stage_info="2 | Этап: Консультация / предложение (выдан гайд)"
-            )
+            await send_guide_with_card(message, guide_res, user_id)
             return
 
     await bot.send_chat_action(chat_id=message.chat.id, action="typing")
