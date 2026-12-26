@@ -937,8 +937,9 @@ async def cmd_start(message: types.Message):
             "Команды для тебя:\n"
             "🌟 /stats или /subs — все подписчики за 25 дней\n"
             "🌟 /guest текст — передать предложение последнему гостю\n"
-            "🌟 /article Тема | ключи | город — сгенерировать статью на сайт\n\n"
-            "Также можешь просто спросить: <i>«сколько подписано»</i>, <i>«как его зовут»</i>, <i>«покажи базу»</i>."
+            "🌟 /article тема — сгенерировать статью\n"
+            "🌟 или просто: <i>«напиши статью сайты»</i>\n\n"
+            "Также можешь спросить: <i>«сколько подписано»</i>, <i>«какие имена»</i>."
         )
         return
 
@@ -1160,8 +1161,6 @@ async def handle_admin_to_guest(message: types.Message, admin_text: str):
         await safe_reply(message, f"Ошибка при отправке гостю: {e}")
 
 
-# === ГЕНЕРАЦИЯ И ПУБЛИКАЦИЯ SEO-СТАТЕЙ ===
-
 def build_article_html(title: str, description: str, html_body: str, slug: str) -> str:
     return f"""<!DOCTYPE html>
 <html lang="ru">
@@ -1228,19 +1227,28 @@ async def generate_seo_article(topic: str, keywords: str, city: str = ""):
             data = await resp.json()
             if resp.status != 200:
                 raise Exception(f"Dify {resp.status}: {data}")
-            raw = data.get("data", {}).get("outputs", {}).get("result", "")
-            raw = re.sub(r"^```json\s*|\s*```$", "", raw.strip())
+            outputs = data.get("data", {}).get("outputs", {})
+            raw = outputs.get("result") or outputs.get("text") or ""
+            raw = re.sub(r"^```json\s*|\s*```$", "", str(raw).strip())
             m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
             if not m:
                 raise Exception("В ответе Dify нет JSON")
             return json.loads(m.group(0))
 
 
-@dp.message(lambda m: m.from_user.id == ADMIN_ID and m.text and m.text.startswith("/article"))
+@dp.message(lambda m: m.from_user.id == ADMIN_ID and m.text and (
+    m.text.startswith("/article")
+    or re.search(r"(?:пришли|напиши|сделай|сгенерируй|создай|давай)\s+стать", m.text, re.I)
+))
 async def cmd_article(message: types.Message):
-    body = message.text[len("/article"):].strip()
+    if message.text.startswith("/article"):
+        body = message.text[len("/article"):].strip()
+    else:
+        m = re.search(r"стать[а-яё]*\s*(?:на сайт|про|на тему|о|об|:|-)?\s*(.+)$", message.text, flags=re.I)
+        body = m.group(1).strip(" ()") if m else ""
+
     if not body:
-        await safe_reply(message, "Формат: <code>/article Тема | ключевые слова | город</code>")
+        await safe_reply(message, "Напиши: <code>напиши статью сайты</code> или <code>/article тема | ключи | город</code>")
         return
 
     parts = [p.strip() for p in body.split("|")]
@@ -1249,7 +1257,6 @@ async def cmd_article(message: types.Message):
     city = parts[2] if len(parts) > 2 else ""
 
     await safe_reply(message, "⏳ Генерирую статью в Dify...")
-
     try:
         art = await generate_seo_article(topic, keywords, city)
     except Exception as e:
@@ -1258,7 +1265,6 @@ async def cmd_article(message: types.Message):
 
     slug = re.sub(r"[^a-z0-9\-]", "", str(art.get("slug", "article")).lower()) or f"article-{int(time.time())}"
     art["slug"] = slug
-
     key = str(message.message_id)
     SEO_ARTICLE_CACHE[key] = art
 
@@ -1266,7 +1272,6 @@ async def cmd_article(message: types.Message):
         types.InlineKeyboardButton(text="✅ Опубликовать", callback_data=f"pub_art:{key}"),
         types.InlineKeyboardButton(text="❌ Отмена", callback_data=f"cancel_art:{key}")
     ]])
-
     preview_body = str(art.get("html_body", ""))[:1500]
     preview = (
         f"📝 <b>Черновик статьи</b>\n\n"
