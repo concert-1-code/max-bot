@@ -6,6 +6,7 @@ import math
 import html
 import json
 import asyncio
+import ftplib
 import aiohttp
 import subprocess
 import tempfile
@@ -17,38 +18,29 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import CommandStart
 from aiohttp import web
 
-# Берем ключи из настроек Render (Environment Variables)
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 DIFY_API_KEY = os.getenv("DIFY_API_KEY")
+SEO_DIFY_KEY = os.getenv("SEO_DIFY_KEY")
 
-# ID администратора (из Render или запасной вариант)
 ADMIN_ID_RAW = os.getenv("ADMIN_ID", "1162107284")
 ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW and str(ADMIN_ID_RAW).isdigit() else 1162107284
 
-# 1. Создаем бота и диспетчер
 bot = Bot(token=TELEGRAM_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
-# Память для диалогов и последнего ответа (для контекста гайдов)
 user_conversations = {}
 user_last_bot_answer = {}
 
-# Файл для сохранения базы подписчиков
 SUBSCRIBERS_FILE = "subscribers.json"
 SUBSCRIBERS_DAYS = 25
-SUBSCRIBERS_TTL = SUBSCRIBERS_DAYS * 24 * 60 * 60  # 25 дней в секундах
+SUBSCRIBERS_TTL = SUBSCRIBERS_DAYS * 24 * 60 * 60
 
-# База подписчиков: user_id (str) -> dict
 subscribers = {}
-
-# Кого уже уведомляли
 started_notified = set()
 notified_new_users = set()
-
-# Кэш сгенерированных картинок (в байтах)
 card_cache = {}
+SEO_ARTICLE_CACHE = {}
 
-# Ключевые слова для этапа 3
 HANDOFF_KEYWORDS = [
     "руководител", "менеджер", "позвони", "перезвон", "связь", "связаться",
     "заказ", "оформить", "купить", "цена", "стоимость", "сколько стоит",
@@ -57,7 +49,6 @@ HANDOFF_KEYWORDS = [
 PHONE_REGEX = re.compile(r"(\+?\d[\d\s\-\(\)]{7,}\d)")
 EMAIL_REGEX = re.compile(r"[\w\.-]+@[\w\.-]+\.\w+")
 
-# Бесплатные гайды (тёплое оформление, без blockquote и без ссылок)
 GUIDES = {
     "1": {
         "key": "1",
@@ -165,8 +156,6 @@ ADMIN_TO_GUEST_TARGETS = [
 ]
 
 
-# === ГЕНЕРАЦИЯ ТЁПЛЫХ КАРТОЧЕК-ИЛЛЮСТРАЦИЙ ===
-
 def find_font(size: int, bold: bool = True):
     paths = []
     if bold:
@@ -224,7 +213,6 @@ def generate_warm_card(
     footer: str = "Макс • ИИ-ассистент"
 ) -> bytes:
     W, H = 1000, 500
-    # Градиентный фон (тёмно-тёплый)
     base = Image.new("RGB", (1, H))
     draw_base = ImageDraw.Draw(base)
     for y in range(H):
@@ -235,20 +223,16 @@ def generate_warm_card(
         draw_base.point((0, y), fill=(r, g, b))
     img = base.resize((W, H), Image.BILINEAR).convert("RGBA")
 
-    # Светящиеся тёплые круги
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ov_draw = ImageDraw.Draw(overlay)
-
     ar, ag, ab = accent
 
-    # Большое свечение справа
     for rad, alpha in [(260, 26), (190, 36), (120, 48)]:
         ov_draw.ellipse(
             [W - 210 - rad, H // 2 - rad + 15, W - 210 + rad, H // 2 + rad + 15],
             fill=(ar, ag, ab, alpha)
         )
 
-    # Маленькое свечение слева сверху
     for rad, alpha in [(160, 18), (100, 28)]:
         ov_draw.ellipse(
             [-60 - rad // 2, -60 - rad // 2, -60 + rad // 2, -60 + rad // 2],
@@ -258,7 +242,6 @@ def generate_warm_card(
     img = Image.alpha_composite(img, overlay)
     draw = ImageDraw.Draw(img)
 
-    # Тонкая тёплая рамка
     draw.rounded_rectangle(
         [18, 18, W - 18, H - 18],
         radius=28,
@@ -266,7 +249,6 @@ def generate_warm_card(
         width=2
     )
 
-    # Крупный номер/эмблема справа
     big_font = find_font(230, bold=True)
     big_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     big_draw = ImageDraw.Draw(big_layer)
@@ -279,7 +261,6 @@ def generate_warm_card(
     img = Image.alpha_composite(img, big_layer)
     draw = ImageDraw.Draw(img)
 
-    # Плашка-бейдж слева сверху
     badge_font = find_font(24, bold=True)
     b_bbox = draw.textbbox((0, 0), badge, font=badge_font)
     b_w = b_bbox[2] - b_bbox[0]
@@ -287,14 +268,8 @@ def generate_warm_card(
     pad_x, pad_y = 20, 10
     badge_rect = [55, 55, 55 + b_w + pad_x * 2, 55 + b_h + pad_y * 2]
     draw.rounded_rectangle(badge_rect, radius=18, fill=(ar, ag, ab, 235))
-    draw.text(
-        (55 + pad_x, 55 + pad_y - 2),
-        badge,
-        font=badge_font,
-        fill=(24, 14, 8)
-    )
+    draw.text((55 + pad_x, 55 + pad_y - 2), badge, font=badge_font, fill=(24, 14, 8))
 
-    # Заголовок
     title_font = find_font(50, bold=True)
     title_lines = wrap_text(draw, title, title_font, max_width=620)
     y_text = 135
@@ -302,7 +277,6 @@ def generate_warm_card(
         draw.text((55, y_text), line, font=title_font, fill=(255, 245, 230))
         y_text += 60
 
-    # Подзаголовок
     sub_font = find_font(26, bold=False)
     y_text += 10
     sub_lines = wrap_text(draw, subtitle, sub_font, max_width=600)
@@ -310,14 +284,11 @@ def generate_warm_card(
         draw.text((55, y_text), line, font=sub_font, fill=(255, 208, 145))
         y_text += 36
 
-    # Разделитель
     draw.line([(55, H - 95), (320, H - 95)], fill=(ar, ag, ab, 180), width=3)
 
-    # Футер
     footer_font = find_font(22, bold=False)
     draw.text((55, H - 78), footer, font=footer_font, fill=(210, 170, 125))
 
-    # Сохраняем в PNG байты
     out = io.BytesIO()
     img.convert("RGB").save(out, format="PNG", optimize=True)
     return out.getvalue()
@@ -555,8 +526,6 @@ def is_admin_stats_query(text: str) -> bool:
     ])
     return has_count and has_people
 
-
-# === АВТО-УКРАШЕНИЕ (ТЁПЛОЕ, БЕЗ КРАСНЫХ ЛИНИЙ BLOCKQUOTE) ===
 
 EMOJI_HAS = re.compile(
     r"[\U0001F300-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF\uFE0F]"
@@ -967,7 +936,8 @@ async def cmd_start(message: types.Message):
             "👋 <b>Привет, Босс!</b> Я на связи. 🧡\n\n"
             "Команды для тебя:\n"
             "🌟 /stats или /subs — все подписчики за 25 дней\n"
-            "🌟 /guest текст — передать предложение последнему гостю\n\n"
+            "🌟 /guest текст — передать предложение последнему гостю\n"
+            "🌟 /article Тема | ключи | город — сгенерировать статью на сайт\n\n"
             "Также можешь просто спросить: <i>«сколько подписано»</i>, <i>«как его зовут»</i>, <i>«покажи базу»</i>."
         )
         return
@@ -1190,6 +1160,157 @@ async def handle_admin_to_guest(message: types.Message, admin_text: str):
         await safe_reply(message, f"Ошибка при отправке гостю: {e}")
 
 
+# === ГЕНЕРАЦИЯ И ПУБЛИКАЦИЯ SEO-СТАТЕЙ ===
+
+def build_article_html(title: str, description: str, html_body: str, slug: str) -> str:
+    return f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{html.escape(title)} | DIRECT.PRO & AI</title>
+<meta name="description" content="{html.escape(description)}">
+<link rel="stylesheet" href="../css/style.css">
+<style>
+.art-page{{padding:110px 0 60px;max-width:820px;margin:0 auto}}
+.art-page h1{{font-size:40px;line-height:1.15;margin-bottom:18px;color:#fff}}
+.art-page h2{{font-size:28px;margin:28px 0 12px;color:#fff}}
+.art-page h3{{font-size:22px;margin:22px 0 10px;color:#fff}}
+.art-page p,.art-page li{{color:#d4d4e2;font-size:17px;line-height:1.75;margin-bottom:14px}}
+.art-page ul,.art-page ol{{padding-left:22px;margin-bottom:18px}}
+.art-page blockquote{{border-left:3px solid #ff2e88;padding:12px 18px;background:rgba(255,255,255,.03);border-radius:12px;margin:18px 0}}
+.art-page a{{color:#00d9ff;text-decoration:underline}}
+.art-back{{display:inline-block;margin-bottom:24px;color:#8a8a9e;font-size:14px}}
+</style>
+</head>
+<body>
+<header><div class="wrap nav"><a href="../index.html" class="logo"><span class="dot"></span><b>DIRECT.PRO & AI</b></a></div></header>
+<main class="wrap art-page">
+  <a href="../index.html#articles" class="art-back">← Все статьи</a>
+  {html_body}
+</main>
+<footer><div class="wrap foot"><div>© 2026 DIRECT.PRO & AI. Все права защищены.</div></div></footer>
+</body>
+</html>"""
+
+
+def upload_article_ftp(slug: str, html_text: str) -> str:
+    host = os.getenv("FTP_HOST")
+    user = os.getenv("FTP_USER")
+    password = os.getenv("FTP_PASS")
+    base_dir = (os.getenv("FTP_DIR") or "/blog").rstrip("/")
+    filename = f"{base_dir}/{slug}.html"
+
+    ftp = ftplib.FTP(host, timeout=40)
+    ftp.login(user, password)
+    ftp.set_pasv(True)
+    ftp.storbinary(f"STOR {filename}", io.BytesIO(html_text.encode("utf-8")))
+    ftp.quit()
+    return f"https://fest-vedu.ru/DIREKT/blog/{slug}.html"
+
+
+async def generate_seo_article(topic: str, keywords: str, city: str = ""):
+    if not SEO_DIFY_KEY:
+        raise Exception("SEO_DIFY_KEY не задан в Render")
+
+    headers = {
+        "Authorization": f"Bearer {SEO_DIFY_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "inputs": {"topic": topic, "keywords": keywords, "city": city},
+        "response_mode": "blocking",
+        "user": str(ADMIN_ID),
+    }
+    timeout = aiohttp.ClientTimeout(total=180)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post("https://api.dify.ai/v1/workflows/run", json=payload, headers=headers) as resp:
+            data = await resp.json()
+            if resp.status != 200:
+                raise Exception(f"Dify {resp.status}: {data}")
+            raw = data.get("data", {}).get("outputs", {}).get("result", "")
+            raw = re.sub(r"^```json\s*|\s*```$", "", raw.strip())
+            m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+            if not m:
+                raise Exception("В ответе Dify нет JSON")
+            return json.loads(m.group(0))
+
+
+@dp.message(lambda m: m.from_user.id == ADMIN_ID and m.text and m.text.startswith("/article"))
+async def cmd_article(message: types.Message):
+    body = message.text[len("/article"):].strip()
+    if not body:
+        await safe_reply(message, "Формат: <code>/article Тема | ключевые слова | город</code>")
+        return
+
+    parts = [p.strip() for p in body.split("|")]
+    topic = parts[0] if parts else ""
+    keywords = parts[1] if len(parts) > 1 else topic
+    city = parts[2] if len(parts) > 2 else ""
+
+    await safe_reply(message, "⏳ Генерирую статью в Dify...")
+
+    try:
+        art = await generate_seo_article(topic, keywords, city)
+    except Exception as e:
+        await safe_reply(message, f"Ошибка генерации: {e}")
+        return
+
+    slug = re.sub(r"[^a-z0-9\-]", "", str(art.get("slug", "article")).lower()) or f"article-{int(time.time())}"
+    art["slug"] = slug
+
+    key = str(message.message_id)
+    SEO_ARTICLE_CACHE[key] = art
+
+    kb = types.InlineKeyboardMarkup(inline_keyboard=[[
+        types.InlineKeyboardButton(text="✅ Опубликовать", callback_data=f"pub_art:{key}"),
+        types.InlineKeyboardButton(text="❌ Отмена", callback_data=f"cancel_art:{key}")
+    ]])
+
+    preview_body = str(art.get("html_body", ""))[:1500]
+    preview = (
+        f"📝 <b>Черновик статьи</b>\n\n"
+        f"<b>Title:</b> {html.escape(str(art.get('title', '')))}\n"
+        f"<b>Description:</b> {html.escape(str(art.get('description', '')))}\n"
+        f"<b>Slug:</b> <code>{html.escape(slug)}</code>\n\n"
+        f"<b>Фрагмент HTML:</b>\n{html.escape(preview_body)}..."
+    )
+    await message.reply(preview, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+
+@dp.callback_query(lambda c: c.data and (c.data.startswith("pub_art:") or c.data.startswith("cancel_art:")))
+async def cb_article(call: types.CallbackQuery):
+    action, key = call.data.split(":", 1)
+    art = SEO_ARTICLE_CACHE.pop(key, None)
+
+    try:
+        await call.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    if not art:
+        await call.answer("Черновик устарел")
+        return
+
+    if action == "cancel_art":
+        await call.message.answer("❌ Публикация отменена.")
+        await call.answer()
+        return
+
+    await call.answer("Публикую...")
+    try:
+        html_doc = build_article_html(
+            art.get("title", "Статья"),
+            art.get("description", ""),
+            art.get("html_body", ""),
+            art["slug"]
+        )
+        url = await asyncio.to_thread(upload_article_ftp, art["slug"], html_doc)
+        await call.message.answer(f"✅ <b>Статья опубликована:</b>\n{url}")
+    except Exception as e:
+        await call.message.answer(f"⚠️ Ошибка загрузки на FTP: {html.escape(str(e))}")
+
+
 @dp.message()
 async def handle_message(message: types.Message):
     if message.text and message.text.startswith("/"):
@@ -1237,7 +1358,6 @@ async def handle_message(message: types.Message):
     if user_id not in notified_new_users:
         notified_new_users.add(user_id)
 
-    # Обработка запросов про погоду (через wttr.in, без Dify)
     if message.text and "погод" in message.text.lower():
         weather_text = await get_weather_text(message.text)
         if weather_text:
@@ -1250,7 +1370,6 @@ async def handle_message(message: types.Message):
             user_last_bot_answer[user_id] = reply_text
             return
 
-    # Перехват запроса гайда (цифра, точное «покажи», явная просьба; отказы игнорируются)
     if message.text:
         guide_res = detect_guide_request(message.text, user_last_bot_answer.get(user_id, ""))
 
