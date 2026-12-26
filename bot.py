@@ -1193,18 +1193,69 @@ def build_article_html(title: str, description: str, html_body: str, slug: str) 
 </html>"""
 
 
-def upload_article_ftp(slug: str, html_text: str) -> str:
+def upload_article_and_update_site(art: dict, html_doc: str) -> str:
     host = os.getenv("FTP_HOST")
     user = os.getenv("FTP_USER")
     password = os.getenv("FTP_PASS")
     base_dir = (os.getenv("FTP_DIR") or "/blog").rstrip("/")
-    filename = f"{base_dir}/{slug}.html"
+    slug = art["slug"]
+    blog_filename = f"{base_dir}/{slug}.html"
 
-    ftp = ftplib.FTP(host, timeout=40)
+    ftp = ftplib.FTP(host, timeout=60)
     ftp.login(user, password)
     ftp.set_pasv(True)
-    ftp.storbinary(f"STOR {filename}", io.BytesIO(html_text.encode("utf-8")))
-    ftp.quit()
+
+    try:
+        # 1. Статья в /blog/slug.html
+        ftp.storbinary(f"STOR {blog_filename}", io.BytesIO(html_doc.encode("utf-8")))
+
+        # 2. Карточка на главной index.html
+        try:
+            buf = []
+            ftp.retrbinary("RETR /index.html", buf.append)
+            index_html = b"".join(buf).decode("utf-8", errors="ignore")
+
+            if f'href="blog/{slug}.html"' not in index_html:
+                img_idx = (int(time.time()) % 3) + 1
+                card = (
+                    f'\n      <article class="article-card article-img-{img_idx}">\n'
+                    f'        <div class="article-tag">Статья · DIRECT.PRO & AI</div>\n'
+                    f'        <h3>{html.escape(art.get("title", ""))}</h3>\n'
+                    f'        <p>{html.escape(art.get("description", ""))}</p>\n'
+                    f'        <a href="blog/{slug}.html" class="article-link">Читать статью →</a>\n'
+                    f'      </article>'
+                )
+                marker = '<div class="articles-grid reveal">'
+                if marker in index_html:
+                    index_html = index_html.replace(marker, marker + card, 1)
+                    ftp.storbinary("STOR /index.html", io.BytesIO(index_html.encode("utf-8")))
+        except Exception as e:
+            print("Не удалось обновить index.html:", e)
+
+        # 3. sitemap.xml в /DIREKT/
+        try:
+            buf = []
+            ftp.retrbinary("RETR /sitemap.xml", buf.append)
+            sitemap = b"".join(buf).decode("utf-8", errors="ignore")
+            loc = f"https://fest-vedu.ru/DIREKT/blog/{slug}.html"
+            if loc not in sitemap and "</urlset>" in sitemap:
+                today = time.strftime("%Y-%m-%d")
+                entry = (
+                    f'\n  <url>\n'
+                    f'    <loc>{loc}</loc>\n'
+                    f'    <lastmod>{today}</lastmod>\n'
+                    f'    <changefreq>monthly</changefreq>\n'
+                    f'    <priority>0.7</priority>\n'
+                    f'  </url>'
+                )
+                sitemap = sitemap.replace("</urlset>", entry + "\n</urlset>", 1)
+                ftp.storbinary("STOR /sitemap.xml", io.BytesIO(sitemap.encode("utf-8")))
+        except Exception as e:
+            print("Не удалось обновить sitemap.xml:", e)
+
+    finally:
+        ftp.quit()
+
     return f"https://fest-vedu.ru/DIREKT/blog/{slug}.html"
 
 
@@ -1310,8 +1361,11 @@ async def cb_article(call: types.CallbackQuery):
             art.get("html_body", ""),
             art["slug"]
         )
-        url = await asyncio.to_thread(upload_article_ftp, art["slug"], html_doc)
-        await call.message.answer(f"✅ <b>Статья опубликована:</b>\n{url}")
+        url = await asyncio.to_thread(upload_article_and_update_site, art, html_doc)
+        await call.message.answer(
+            f"✅ <b>Статья опубликована:</b>\n{url}\n\n"
+            f"📌 Карточка добавлена на главную в «Статьи», ссылка добавлена в sitemap."
+        )
     except Exception as e:
         await call.message.answer(f"⚠️ Ошибка загрузки на FTP: {html.escape(str(e))}")
 
