@@ -1197,66 +1197,115 @@ def upload_article_and_update_site(art: dict, html_doc: str) -> str:
     host = os.getenv("FTP_HOST")
     user = os.getenv("FTP_USER")
     password = os.getenv("FTP_PASS")
-    base_dir = (os.getenv("FTP_DIR") or "blog").strip("/")
+    env_dir = (os.getenv("FTP_DIR") or "").strip()
     slug = art["slug"]
-    blog_filename = f"{base_dir}/{slug}.html" if base_dir else f"{slug}.html"
 
     ftp = ftplib.FTP(host, timeout=60)
     ftp.login(user, password)
     ftp.set_pasv(True)
 
+    candidates = []
+    if env_dir:
+        candidates.append(env_dir)
+        candidates.append("/" + env_dir.strip("/"))
+    candidates += [
+        "blog",
+        "/blog",
+        "/www.fest-vedu.ru/DIREKT/blog",
+        "/www/fest-vedu.ru/DIREKT/blog",
+        "/DIREKT/blog",
+        "DIREKT/blog",
+    ]
+    seen = set()
+    cand_clean = []
+    for c in candidates:
+        if c and c not in seen:
+            seen.add(c)
+            cand_clean.append(c)
+
+    blog_dir = None
+    for c in cand_clean:
+        try:
+            ftp.cwd(c)
+            blog_dir = c
+            break
+        except Exception:
+            continue
+
+    if not blog_dir:
+        root_candidates = [
+            "/www.fest-vedu.ru/DIREKT",
+            "/www.fest-vedu.ru/DIREKT",
+            "/DIREKT",
+            ".",
+            "/",
+        ]
+        root_dir = None
+        for r in root_candidates:
+            try:
+                ftp.cwd(r)
+                if "index.html" in ftp.nlst():
+                    root_dir = r
+                    break
+            except Exception:
+                continue
+        if not root_dir:
+            ftp.quit()
+            raise Exception("Не найдена папка blog и корень сайта на FTP. Проверьте FTP_DIR и домашнюю директорию FTP-пользователя.")
+        try:
+            ftp.mkd("blog")
+        except Exception:
+            pass
+        ftp.cwd("blog")
+        blog_dir = "blog"
+
+    ftp.storbinary(f"STOR {slug}.html", io.BytesIO(html_doc.encode("utf-8")))
+
     try:
-        # 1. Статья в blog/slug.html
-        ftp.storbinary(f"STOR {blog_filename}", io.BytesIO(html_doc.encode("utf-8")))
+        ftp.cwd("..")
+        buf = []
+        ftp.retrbinary("RETR index.html", buf.append)
+        index_html = b"".join(buf).decode("utf-8", errors="ignore")
+        if f'href="blog/{slug}.html"' not in index_html:
+            img_idx = (int(time.time()) % 3) + 1
+            card = (
+                f'\n      <article class="article-card article-img-{img_idx}">\n'
+                f'        <div class="article-tag">Статья · DIRECT.PRO & AI</div>\n'
+                f'        <h3>{html.escape(art.get("title", ""))}</h3>\n'
+                f'        <p>{html.escape(art.get("description", ""))}</p>\n'
+                f'        <a href="blog/{slug}.html" class="article-link">Читать статью →</a>\n'
+                f'      </article>'
+            )
+            marker = '<div class="articles-grid reveal">'
+            if marker in index_html:
+                index_html = index_html.replace(marker, marker + card, 1)
+                ftp.storbinary("STOR index.html", io.BytesIO(index_html.encode("utf-8")))
+    except Exception as e:
+        print("Не удалось обновить index.html:", e)
 
-        # 2. Карточка на главной index.html (без ведущего слэша)
-        try:
-            buf = []
-            ftp.retrbinary("RETR index.html", buf.append)
-            index_html = b"".join(buf).decode("utf-8", errors="ignore")
+    try:
+        ftp.cwd("..")
+        buf = []
+        ftp.retrbinary("RETR sitemap.xml", buf.append)
+        sitemap = b"".join(buf).decode("utf-8", errors="ignore")
+        loc = f"https://fest-vedu.ru/DIREKT/blog/{slug}.html"
+        if loc not in sitemap and "</urlset>" in sitemap:
+            today = time.strftime("%Y-%m-%d")
+            entry = (
+                f'\n  <url>\n'
+                f'    <loc>{loc}</loc>\n'
+                f'    <lastmod>{today}</lastmod>\n'
+                f'    <changefreq>monthly</changefreq>\n'
+                f'    <priority>0.7</priority>\n'
+                f'  </url>'
+            )
+            sitemap = sitemap.replace("</urlset>", entry + "\n</urlset>", 1)
+            ftp.storbinary("STOR sitemap.xml", io.BytesIO(sitemap.encode("utf-8")))
+    except Exception as e:
+        print("Не удалось обновить sitemap.xml:", e)
 
-            if f'href="{blog_filename}"' not in index_html and f'href="blog/{slug}.html"' not in index_html:
-                img_idx = (int(time.time()) % 3) + 1
-                card = (
-                    f'\n      <article class="article-card article-img-{img_idx}">\n'
-                    f'        <div class="article-tag">Статья · DIRECT.PRO & AI</div>\n'
-                    f'        <h3>{html.escape(art.get("title", ""))}</h3>\n'
-                    f'        <p>{html.escape(art.get("description", ""))}</p>\n'
-                    f'        <a href="{blog_filename}" class="article-link">Читать статью →</a>\n'
-                    f'      </article>'
-                )
-                marker = '<div class="articles-grid reveal">'
-                if marker in index_html:
-                    index_html = index_html.replace(marker, marker + card, 1)
-                    ftp.storbinary("STOR index.html", io.BytesIO(index_html.encode("utf-8")))
-        except Exception as e:
-            print("Не удалось обновить index.html:", e)
-
-        # 3. sitemap.xml в корне DIREKT (без ведущего слэша)
-        try:
-            buf = []
-            ftp.retrbinary("RETR sitemap.xml", buf.append)
-            sitemap = b"".join(buf).decode("utf-8", errors="ignore")
-            loc = f"https://fest-vedu.ru/DIREKT/{blog_filename}"
-            if loc not in sitemap and "</urlset>" in sitemap:
-                today = time.strftime("%Y-%m-%d")
-                entry = (
-                    f'\n  <url>\n'
-                    f'    <loc>{loc}</loc>\n'
-                    f'    <lastmod>{today}</lastmod>\n'
-                    f'    <changefreq>monthly</changefreq>\n'
-                    f'    <priority>0.7</priority>\n'
-                    f'  </url>'
-                )
-                sitemap = sitemap.replace("</urlset>", entry + "\n</urlset>", 1)
-                ftp.storbinary("STOR sitemap.xml", io.BytesIO(sitemap.encode("utf-8")))
-        except Exception as e:
-            print("Не удалось обновить sitemap.xml:", e)
-
-    finally:
-        ftp.quit()
-
-    return f"https://fest-vedu.ru/DIREKT/{blog_filename}"
+    ftp.quit()
+    return f"https://fest-vedu.ru/DIREKT/blog/{slug}.html"
 
 
 async def generate_seo_article(topic: str, keywords: str, city: str = ""):
